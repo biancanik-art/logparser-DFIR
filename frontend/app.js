@@ -7285,6 +7285,19 @@
 
   async function exportBatchForensicWorkbook() {
     try {
+      const fromInput = document.getElementById("hunting-time-from");
+      const toInput = document.getElementById("hunting-time-to");
+      const fromVal = fromInput ? fromInput.value.trim() : "";
+      const toVal = toInput ? toInput.value.trim() : "";
+      const rawBatchInput = crossBatchInput ? crossBatchInput.value.trim() : "";
+
+      // If examiner entered a time window or hunting IOCs and hasn't searched yet,
+      // run the cross-batch hunt so latestMasterTimelineEvents is ready:
+      if ((!latestMasterTimelineEvents || latestMasterTimelineEvents.length === 0) && (fromVal || toVal || rawBatchInput)) {
+        showProgress("Correlating Master Timeline for active timeframe/indicators before export...", 0.3);
+        await runCrossBatchSearch();
+      }
+
       const defaultName = `full_case_forensic_workbook_${new Date().toISOString().slice(0, 10)}.xlsx`;
       const savePath = await invoke("plugin:dialog|save", {
         options: {
@@ -7301,11 +7314,32 @@
         cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null
       }));
 
+      const timelineEventsToExport = (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0)
+        ? latestMasterTimelineEvents.map(r => ({
+            fileName: r.fileName || r.file_name || (r.path ? r.path.split(/[\\/]/).pop() : "File"),
+            path: r.path || "",
+            rowNum: Number(r.rowNum ?? r.row_num ?? 0),
+            epochMs: r.epochMs ?? r.epoch_ms ?? null,
+            utcText: (r.utcText === "—" ? null : r.utcText) ?? r.utc_text ?? null,
+            user: (r.user === "—" ? null : r.user) ?? null,
+            host: (r.host === "—" ? null : r.host) ?? null,
+            action: (r.action === "—" ? null : r.action) ?? null,
+            details: (r.details === "—" ? null : r.details) ?? r.rawDetails ?? r.raw_details ?? null,
+            mitreTags: Array.isArray(r.mitreTags)
+              ? r.mitreTags
+              : Array.isArray(r.mitre_tags)
+              ? r.mitre_tags
+              : [],
+            rawFields: r.rawFields || r.raw_fields || {},
+          }))
+        : null;
+
       const res = await invoke("export_forensic_workbook", {
         destPath: savePath,
         analystName: "DFIR Examiner",
         files: fileTargets.length > 0 ? fileTargets : null,
         batchResults: (latestBatchResults && latestBatchResults.length > 0) ? latestBatchResults : null,
+        events: timelineEventsToExport,
       });
       hideProgress();
       alert(`Full Case Master Workbook Export Complete!\n\nExcel: ${res.xlsxPath}\nCSV Timeline: ${res.csvTimelinePath}\nTotal Records: ${res.totalExported}`);

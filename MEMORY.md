@@ -1,8 +1,8 @@
 # `logparser-DFIR` — Comprehensive Project Memory & Architecture Guide
 
-**Last Updated:** 2026-11-11 00:45 UTC  
+**Last Updated:** 2026-11-27 00:27 UTC  
 **Repository Path:** `C:\Users\xt\Documents\Codex\2026-11-02\forensic-memory-master-timeline-event-discrepancy\work\release-gate-git`  
-**Current Tag:** `v0.3.9` (Commit `3d029aa`)  
+**Current Tag:** `v0.3.9` (Commit `3d029aa` + pending export/timezone fixes)  
 **Active Branch:** `master`  
 **Upstream Remote:** `https://github.com/biancanik-art/logparser-DFIR.git`
 
@@ -126,7 +126,8 @@ logparser-DFIR/
 
 | Commit | Version / Tag | Description & Scope |
 | :--- | :--- | :--- |
-| `3d029aa` | **v0.3.9** *(Current)* | **fix(intel):** Correlated Attack Chains evidence visibility in Evidence Grid, provenance tracking (`filePath`/`fileName`), race condition mitigation, and sample rows expansion to 1,000. |
+| `HEAD` | **v0.3.9** *(Current)* | **fix(export, intel):** Prevent Excel row/col limits crash (1,048,576 x 16,384), populate Master Timeline in Full Case Workbook with active hunted events, and support flexible timezone offsets (`PDT -5`, `-5`, `EST`, etc.). |
+| `3d029aa` | **v0.3.9** | **fix(intel):** Correlated Attack Chains evidence visibility in Evidence Grid, provenance tracking (`filePath`/`fileName`), race condition mitigation, and sample rows expansion to 1,000. |
 | `ea76f69` | **v0.3.9** | **feat(export):** Decoupled tripartite export architecture: Hunted Timeline (.xlsx), Searched IOCs (.xlsx), and Full Case Forensic Workbook (.xlsx). |
 | `1a94f09` | **v0.3.9** | **feat(ai):** Multi-model local offline AI registry (Mistral, Granite, GPT-OSS), chunked analysis pipeline, uncapped master timeline export. |
 | `3b9dbe7` | **v0.3.9** | **test(ai):** Deterministic mock download testing and model registry verification. |
@@ -173,6 +174,31 @@ logparser-DFIR/
 - Original JSON/EVTX field paths (e.g. `Event.System.EventID`) preserved in raw metadata.
 - Automatic full-text search index (`rows_fts`) created and maintained for all imported datasets.
 
+### D. Excel Limits Crash Prevention & Correlated Master Timeline Export (2026-11)
+- **Problem**: In multi-file cases (e.g., 191 files, `FileSystemEnumeration.csv` with 350,380 rows), clicking `Full Case Workbook (.xlsx)` crashed with:
+  `Export failed: Row or column exceeds Excel's allowed limits (1,048,576 x 16,384)`.
+  Additionally, the workbook did not populate the `MASTER TIMELINE` sheet with the active hunted IOCs or timeframe-filtered events.
+- **Root Cause**:
+  1. `universal_export.rs` applied `master_sheet.autofilter(0, 0, row_idx - 1, 14)` where `row_idx - 1` exceeded 1,048,574 rows when aggregating all raw rows across files, causing `rust_xlsxwriter` to return `XlsxError::RowColumnLimitExceeded`.
+  2. Write operations across `master_sheet`, `ioc_sheet`, `inv_sheet`, `acc_sheet`, and `res_sheet` lacked hard row (< 1,048,575) and column (< 16,384) bounds.
+  3. The `export_forensic_workbook` command did not accept or pass timeline events, defaulting to an unfiltered sweep of raw tables.
+  4. Frontend `exportBatchForensicWorkbook()` did not forward active hunted timeline events (`latestMasterTimelineEvents`), nor did it trigger search if the user set timeframe or IOC filters without clicking search first.
+- **Solution**:
+  1. Clamped all worksheet row writes to `< 1_048_575` and column writes to `< 16_384` in both `universal_export.rs` and `export.rs`.
+  2. Clamped all `autofilter` ranges: `autofilter(0, 0, std::cmp::min(row_idx - 1, 1_048_574), ...)`.
+  3. Extended `export_forensic_workbook` command and `export_multi_file_forensic_workbook` with `events: Option<Vec<CorrelatedTimelineEvent>>`. When provided, the `MASTER TIMELINE` sheet is populated with the correlated hunted timeline events (timestamp, entity, MITRE tags, file provenance, and details).
+  4. Enhanced `frontend/app.js` to automatically run `runCrossBatchSearch()` if hunting criteria are present and pass `timelineEventsToExport` to the backend.
+
+### E. Flexible Timezone Parsing & UTC Normalization (2026-11)
+- **Problem**: Analysts need to specify non-standard timezone expressions in "Data Mapping & Rules" (e.g., `PDT -5`, `-5`, `EST`, `UTC-5`, `+02:00`) and have all extracted event timestamps converted to UTC.
+- **Root Cause**:
+  1. `parse_fixed_offset` in `src-tauri/src/intel/time.rs` strictly required 2-digit offset format (e.g. `-05`) and rejected single-digit hour offsets (`-5`, `+2`), spaced offsets (`UTC -5`), and compound strings (`PDT -5`).
+  2. Abbreviation lookup table only contained `PDT` and `PST`.
+- **Solution**:
+  1. Expanded `parse_supported_timezone_abbreviation` to support all major US, European, and Australian abbreviations (`PDT`, `PST`, `MDT`, `MST`, `CDT`, `CST`, `EDT`, `EST`, `AKDT`, `AKST`, `HST`, `WET`, `WEST`/`BST`, `CET`, `CEST`, `EET`, `EEST`, `AWST`, `ACST`, `ACDT`, `AEST`, `AEDT`).
+  2. Enhanced `parse_fixed_offset` with regex matching single-digit hours (`-5`, `+2`), compound format (`PDT -5`, `EST -5`), and prefix variations (`UTC -5`, `GMT +2`).
+  3. When "Use timezone" is applied in "Data Mapping & Rules", timestamps are resolved to UTC epoch milliseconds and stored in `_row_time` for timeline sorting and UTC boundary filtering.
+
 ---
 
 ## 6. How to Build, Test, and Verify
@@ -182,7 +208,7 @@ logparser-DFIR/
 Set-Location "C:\Users\xt\Documents\Codex\2026-11-02\forensic-memory-master-timeline-event-discrepancy\work\release-gate-git"
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
-*Current test status: 334 passed, 0 failed, 3 ignored.*
+*Current test status: 335 passed, 0 failed, 3 ignored.*
 
 ### Frontend Automated Unit Tests (Node.js)
 ```powershell

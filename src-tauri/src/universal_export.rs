@@ -1,7 +1,7 @@
 use crate::db;
 use crate::intel::universal_ioc::IocMatchItem;
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use rust_xlsxwriter::{Format, Workbook, Worksheet, XlsxError};
 use serde_json::Value;
@@ -185,7 +185,9 @@ fn write_timeline_entry(
 
     if *row_idx < 1_048_570 {
         for (col_idx, val) in cols.iter().enumerate() {
-            master_sheet.write_string(*row_idx, col_idx as u16, *val)?;
+            if col_idx < 16_384 {
+                master_sheet.write_string(*row_idx, col_idx as u16, *val)?;
+            }
         }
     }
 
@@ -940,7 +942,8 @@ pub fn export_forensic_workbook(
 
     // Auto-filter on MASTER TIMELINE
     if row_idx > 1 {
-        master_sheet.autofilter(0, 0, row_idx - 1, 14)?;
+        let last_row = std::cmp::min(row_idx - 1, 1_048_574);
+        master_sheet.autofilter(0, 0, last_row, 14)?;
     }
 
     // ==========================================
@@ -1054,7 +1057,8 @@ pub fn export_forensic_workbook(
     }
 
     if ioc_row_idx > 1 {
-        ioc_sheet.autofilter(0, 0, ioc_row_idx - 1, 6)?;
+        let last_row = std::cmp::min(ioc_row_idx - 1, 1_048_574);
+        ioc_sheet.autofilter(0, 0, last_row, 6)?;
     }
 
     // ==========================================
@@ -1244,7 +1248,8 @@ pub fn export_forensic_workbook(
     }
 
     if inv_row_idx > 1 {
-        inv_sheet.autofilter(0, 0, inv_row_idx - 1, 7)?;
+        let last_row = std::cmp::min(inv_row_idx - 1, 1_048_574);
+        inv_sheet.autofilter(0, 0, last_row, 7)?;
     }
 
     // ==========================================
@@ -1400,7 +1405,8 @@ pub fn export_forensic_workbook(
     }
 
     if acc_row_idx > 1 {
-        acc_sheet.autofilter(0, 0, acc_row_idx - 1, 5)?;
+        let last_row = std::cmp::min(acc_row_idx - 1, 1_048_574);
+        acc_sheet.autofilter(0, 0, last_row, 5)?;
     }
 
     // ==========================================
@@ -1529,6 +1535,7 @@ pub fn export_forensic_workbook(
 pub fn export_multi_file_forensic_workbook(
     targets: &[crate::commands::FileTarget],
     batch_results: Option<&[crate::commands::BatchIndicatorResult]>,
+    events: Option<&[crate::intel::analyst::CorrelatedTimelineEvent]>,
     dest_xlsx: &Path,
     analyst_name: &str,
 ) -> Result<UniversalExportResult> {
@@ -1577,7 +1584,72 @@ pub fn export_multi_file_forensic_workbook(
     let mut all_users: HashSet<String> = HashSet::new();
     let mut all_files_info: Vec<(String, String, i64)> = Vec::new();
 
-    for target in targets {
+    if let Some(timeline_events) = events.filter(|e| !e.is_empty()) {
+        for ev in timeline_events {
+            total_exported += 1;
+            let time_str = ev.utc_text.clone().unwrap_or_else(|| {
+                ev.epoch_ms
+                    .and_then(DateTime::<Utc>::from_timestamp_millis)
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                    .unwrap_or_else(|| "Unknown".to_string())
+            });
+            let host = ev.host.clone().unwrap_or_default();
+            let user_account = ev.user.clone().unwrap_or_default();
+            if !user_account.is_empty() && (user_account.contains('@') || user_account.len() >= 3) {
+                all_users.insert(user_account.clone());
+            }
+            let mitre_tags_str = ev.mitre_tags.join("; ");
+            let event_type = if !mitre_tags_str.is_empty() {
+                if let Some(ref a) = ev.action {
+                    format!("{a} | {mitre_tags_str}")
+                } else {
+                    mitre_tags_str.clone()
+                }
+            } else {
+                ev.action.clone().unwrap_or_else(|| "System Event - Log Entry".to_string())
+            };
+            let is_malicious = if !ev.mitre_tags.is_empty() { "Yes" } else { "Undetermined" };
+            let artifact_info = ev.details.clone().unwrap_or_default();
+            let source_host = ev.raw_fields.get("source_host").or_else(|| ev.raw_fields.get("src_host")).cloned().unwrap_or_default();
+            let source_ip = ev.raw_fields.get("source_ip").or_else(|| ev.raw_fields.get("src_ip")).or_else(|| ev.raw_fields.get("client_ip")).cloned().unwrap_or_default();
+            let dest_host = ev.raw_fields.get("dest_host").or_else(|| ev.raw_fields.get("destination_host")).cloned().unwrap_or_default();
+            let dest_ip = ev.raw_fields.get("dest_ip").or_else(|| ev.raw_fields.get("destination_ip")).cloned().unwrap_or_default();
+            let event_id = ev.raw_fields.get("event_id").or_else(|| ev.raw_fields.get("eventid")).or_else(|| ev.raw_fields.get("id")).cloned().unwrap_or_default();
+            let evidence_source = format!("{}#row={}", ev.file_name, ev.row_num);
+            let notes = ev.details.clone().unwrap_or_else(|| "Correlated Master Timeline event".to_string());
+
+            let _ = write_timeline_entry(
+                master_sheet,
+                &mut csv_lines,
+                &mut row_idx,
+                input_date.as_str(),
+                analyst_name,
+                &time_str,
+                &host,
+                &event_type,
+                &artifact_info,
+                is_malicious,
+                &user_account,
+                &source_host,
+                &source_ip,
+                &dest_host,
+                &dest_ip,
+                &evidence_source,
+                &event_id,
+                &notes,
+            );
+        }
+
+        for target in targets {
+            let file_name = Path::new(&target.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| target.path.clone());
+            let match_count = timeline_events.iter().filter(|e| e.path == target.path).count() as i64;
+            all_files_info.push((file_name, target.path.clone(), match_count));
+        }
+    } else {
+        for target in targets {
         let file_name = Path::new(&target.path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1794,9 +1866,11 @@ pub fn export_multi_file_forensic_workbook(
             }
         }
     }
+    }
 
     if row_idx > 1 {
-        master_sheet.autofilter(0, 0, row_idx - 1, 14)?;
+        let last_row = std::cmp::min(row_idx - 1, 1_048_574);
+        master_sheet.autofilter(0, 0, last_row, 14)?;
     }
 
     // ==========================================
@@ -1841,7 +1915,8 @@ pub fn export_multi_file_forensic_workbook(
                     .join("; ");
                 res_sheet.write_string(r, 4, &breakdown)?;
             }
-            res_sheet.autofilter(0, 0, b_results.len() as u32, 4)?;
+            let last_row = std::cmp::min(b_results.len() as u32, 1_048_574);
+            res_sheet.autofilter(0, 0, last_row, 4)?;
         }
     }
 
@@ -1944,7 +2019,8 @@ pub fn export_multi_file_forensic_workbook(
     }
 
     if ioc_row_idx > 1 {
-        ioc_sheet.autofilter(0, 0, ioc_row_idx - 1, 7)?;
+        let last_row = std::cmp::min(ioc_row_idx - 1, 1_048_574);
+        ioc_sheet.autofilter(0, 0, last_row, 7)?;
     }
 
     // ==========================================
@@ -1983,7 +2059,8 @@ pub fn export_multi_file_forensic_workbook(
         inv_row_idx += 1;
     }
     if inv_row_idx > 1 {
-        inv_sheet.autofilter(0, 0, inv_row_idx - 1, 7)?;
+        let last_row = std::cmp::min(inv_row_idx - 1, 1_048_574);
+        inv_sheet.autofilter(0, 0, last_row, 7)?;
     }
 
     // ==========================================
@@ -2022,7 +2099,8 @@ pub fn export_multi_file_forensic_workbook(
         }
     }
     if acc_row_idx > 1 {
-        acc_sheet.autofilter(0, 0, acc_row_idx - 1, 5)?;
+        let last_row = std::cmp::min(acc_row_idx - 1, 1_048_574);
+        acc_sheet.autofilter(0, 0, last_row, 5)?;
     }
 
     // ==========================================

@@ -531,11 +531,17 @@ pub fn export_unified_multisheet_xlsx(
             }
 
             for (cf_idx, cf_name) in custom_field_names.iter().enumerate() {
-                timeline_sheet.write_string(0, (11 + cf_idx) as u16, cf_name)?;
+                let col = 11 + cf_idx;
+                if col < 16_384 {
+                    timeline_sheet.write_string(0, col as u16, cf_name)?;
+                }
             }
 
             for (row_idx, ev) in events.iter().enumerate() {
                 let excel_row = (row_idx + 1) as u32;
+                if excel_row >= 1_048_575 {
+                    break;
+                }
                 timeline_sheet.write_number(excel_row, 0, (row_idx + 1) as f64)?;
                 timeline_sheet.write_string(
                     excel_row,
@@ -584,12 +590,15 @@ pub fn export_unified_multisheet_xlsx(
                 )?;
 
                 for (cf_idx, cf_name) in custom_field_names.iter().enumerate() {
-                    let val = ev.raw_fields.get(cf_name).map(|s| s.as_str()).unwrap_or("");
-                    timeline_sheet.write_string(
-                        excel_row,
-                        (11 + cf_idx) as u16,
-                        crate::report::excel_safe_string(val).as_ref(),
-                    )?;
+                    let col = 11 + cf_idx;
+                    if col < 16_384 {
+                        let val = ev.raw_fields.get(cf_name).map(|s| s.as_str()).unwrap_or("");
+                        timeline_sheet.write_string(
+                            excel_row,
+                            col as u16,
+                            crate::report::excel_safe_string(val).as_ref(),
+                        )?;
+                    }
                 }
             }
 
@@ -689,14 +698,19 @@ pub fn export_unified_multisheet_xlsx(
 
                 worksheet.write_string(0, 0, "Row #")?;
                 for (col_idx, col) in columns.iter().enumerate() {
-                    worksheet.write_string(
-                        0,
-                        (col_idx + 1) as u16,
-                        crate::report::excel_safe_string(&col.original_name).as_ref(),
-                    )?;
+                    let col_target = col_idx + 1;
+                    if col_target < 16_384 {
+                        worksheet.write_string(
+                            0,
+                            col_target as u16,
+                            crate::report::excel_safe_string(&col.original_name).as_ref(),
+                        )?;
+                    }
                 }
                 let mitre_col_idx = (columns.len() + 1) as u16;
-                worksheet.write_string(0, mitre_col_idx, "MITRE / Threat Tags")?;
+                if (mitre_col_idx as usize) < 16_384 {
+                    worksheet.write_string(0, mitre_col_idx, "MITRE / Threat Tags")?;
+                }
 
                 let mut tags_by_row: std::collections::HashMap<i64, Vec<String>> =
                     std::collections::HashMap::new();
@@ -760,25 +774,33 @@ pub fn export_unified_multisheet_xlsx(
                     }
 
                     for r_num in chunk {
+                        if excel_row >= 1_048_575 {
+                            break;
+                        }
                         if let Some(vals) = chunk_data.get(r_num) {
                             worksheet.write_number(excel_row, 0, *r_num as f64)?;
                             for (col_idx, val) in vals.iter().enumerate() {
-                                worksheet.write_string(
-                                    excel_row,
-                                    (col_idx + 1) as u16,
-                                    crate::report::excel_safe_string(val).as_ref(),
-                                )?;
+                                let col_target = col_idx + 1;
+                                if col_target < 16_384 {
+                                    worksheet.write_string(
+                                        excel_row,
+                                        col_target as u16,
+                                        crate::report::excel_safe_string(val).as_ref(),
+                                    )?;
+                                }
                             }
                             if let Some(tags) = tags_by_row.get(r_num) {
                                 let mut unique_tags = tags.clone();
                                 unique_tags.sort();
                                 unique_tags.dedup();
-                                worksheet.write_string(
-                                    excel_row,
-                                    mitre_col_idx,
-                                    crate::report::excel_safe_string(&unique_tags.join("; "))
-                                        .as_ref(),
-                                )?;
+                                if (mitre_col_idx as usize) < 16_384 {
+                                    worksheet.write_string(
+                                        excel_row,
+                                        mitre_col_idx,
+                                        crate::report::excel_safe_string(&unique_tags.join("; "))
+                                            .as_ref(),
+                                    )?;
+                                }
                             }
                             excel_row += 1;
                         }

@@ -1182,29 +1182,45 @@ pub fn parse_flexible_timestamp(value: &str, default_to_utc: bool) -> (Option<i6
 }
 
 fn parse_fixed_offset(value: &str) -> Option<FixedOffset> {
-    let upper = value.to_ascii_uppercase();
+    let clean = value.trim();
+    let upper = clean.to_ascii_uppercase();
     if matches!(upper.as_str(), "UTC" | "Z" | "ETC/UTC" | "GMT") {
         return FixedOffset::east_opt(0);
     }
 
-    let raw = upper
-        .strip_prefix("UTC")
-        .or_else(|| upper.strip_prefix("GMT"))
-        .unwrap_or(upper.as_str());
+    let mut raw = upper.as_str();
+    for prefix in &["UTC", "GMT", "ETC/GMT", "ETC/UTC"] {
+        if let Some(stripped) = raw.strip_prefix(prefix) {
+            raw = stripped.trim();
+            break;
+        }
+    }
+
+    // Support compound abbreviation and offset like "PDT -5", "PDT -07:00", or "EST -5"
+    if let Some((_abbr, remainder)) = raw.split_once(' ') {
+        let rem_trimmed = remainder.trim();
+        if rem_trimmed.starts_with('+') || rem_trimmed.starts_with('-') {
+            raw = rem_trimmed;
+        }
+    }
+
     let sign = match raw.as_bytes().first()? {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
-    let rest = &raw[1..];
+    let rest = raw[1..].trim();
     let (hours, minutes) = if let Some((hours, minutes)) = rest.split_once(':') {
-        (hours.parse::<i32>().ok()?, minutes.parse::<i32>().ok()?)
-    } else if rest.len() == 2 {
+        (hours.trim().parse::<i32>().ok()?, minutes.trim().parse::<i32>().ok()?)
+    } else if rest.len() == 1 || rest.len() == 2 {
+        // Handles single-digit or double-digit hour offsets like "-5", "-05", "+2", "+03"
         (rest.parse::<i32>().ok()?, 0)
-    } else if rest.len() == 4 {
+    } else if rest.len() == 3 || rest.len() == 4 {
+        // Handles "-500", "-0500"
+        let split_pos = if rest.len() == 3 { 1 } else { 2 };
         (
-            rest[..2].parse::<i32>().ok()?,
-            rest[2..].parse::<i32>().ok()?,
+            rest[..split_pos].parse::<i32>().ok()?,
+            rest[split_pos..].parse::<i32>().ok()?,
         )
     } else {
         return None;
@@ -1217,14 +1233,74 @@ fn parse_fixed_offset(value: &str) -> Option<FixedOffset> {
 
 fn parse_supported_timezone_abbreviation(value: &str) -> Option<(FixedOffset, &'static str)> {
     match value.trim().to_ascii_uppercase().as_str() {
-        // Preserve the examiner's exact daylight/standard-time intent as a fixed offset. An IANA
-        // zone such as America/Los_Angeles remains the correct choice when the evidence spans a
-        // daylight-saving transition.
+        // North American timezones
         "PDT" => {
             FixedOffset::west_opt(7 * 3600).map(|offset| (offset, "PDT (UTC-07:00 fixed offset)"))
         }
         "PST" => {
             FixedOffset::west_opt(8 * 3600).map(|offset| (offset, "PST (UTC-08:00 fixed offset)"))
+        }
+        "MDT" => {
+            FixedOffset::west_opt(6 * 3600).map(|offset| (offset, "MDT (UTC-06:00 fixed offset)"))
+        }
+        "MST" => {
+            FixedOffset::west_opt(7 * 3600).map(|offset| (offset, "MST (UTC-07:00 fixed offset)"))
+        }
+        "CDT" => {
+            FixedOffset::west_opt(5 * 3600).map(|offset| (offset, "CDT (UTC-05:00 fixed offset)"))
+        }
+        "CST" => {
+            FixedOffset::west_opt(6 * 3600).map(|offset| (offset, "CST (UTC-06:00 fixed offset)"))
+        }
+        "EDT" => {
+            FixedOffset::west_opt(4 * 3600).map(|offset| (offset, "EDT (UTC-04:00 fixed offset)"))
+        }
+        "EST" => {
+            FixedOffset::west_opt(5 * 3600).map(|offset| (offset, "EST (UTC-05:00 fixed offset)"))
+        }
+        "AKDT" => {
+            FixedOffset::west_opt(8 * 3600).map(|offset| (offset, "AKDT (UTC-08:00 fixed offset)"))
+        }
+        "AKST" => {
+            FixedOffset::west_opt(9 * 3600).map(|offset| (offset, "AKST (UTC-09:00 fixed offset)"))
+        }
+        "HST" => {
+            FixedOffset::west_opt(10 * 3600).map(|offset| (offset, "HST (UTC-10:00 fixed offset)"))
+        }
+        // European timezones
+        "WET" => {
+            FixedOffset::east_opt(0).map(|offset| (offset, "WET (UTC+00:00 fixed offset)"))
+        }
+        "WEST" | "BST" => {
+            FixedOffset::east_opt(1 * 3600).map(|offset| (offset, "BST/WEST (UTC+01:00 fixed offset)"))
+        }
+        "CET" => {
+            FixedOffset::east_opt(1 * 3600).map(|offset| (offset, "CET (UTC+01:00 fixed offset)"))
+        }
+        "CEST" => {
+            FixedOffset::east_opt(2 * 3600).map(|offset| (offset, "CEST (UTC+02:00 fixed offset)"))
+        }
+        "EET" => {
+            FixedOffset::east_opt(2 * 3600).map(|offset| (offset, "EET (UTC+02:00 fixed offset)"))
+        }
+        "EEST" => {
+            FixedOffset::east_opt(3 * 3600).map(|offset| (offset, "EEST (UTC+03:00 fixed offset)"))
+        }
+        // Australian timezones
+        "AWST" => {
+            FixedOffset::east_opt(8 * 3600).map(|offset| (offset, "AWST (UTC+08:00 fixed offset)"))
+        }
+        "ACST" => {
+            FixedOffset::east_opt(9 * 3600 + 1800).map(|offset| (offset, "ACST (UTC+09:30 fixed offset)"))
+        }
+        "ACDT" => {
+            FixedOffset::east_opt(10 * 3600 + 1800).map(|offset| (offset, "ACDT (UTC+10:30 fixed offset)"))
+        }
+        "AEST" => {
+            FixedOffset::east_opt(10 * 3600).map(|offset| (offset, "AEST (UTC+10:00 fixed offset)"))
+        }
+        "AEDT" => {
+            FixedOffset::east_opt(11 * 3600).map(|offset| (offset, "AEDT (UTC+11:00 fixed offset)"))
         }
         _ => None,
     }
@@ -1857,5 +1933,46 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("metadata is missing"));
+    }
+
+    #[test]
+    fn timezone_resolver_parses_flexible_offsets_and_abbreviations() {
+        // Direct abbreviations
+        let pdt = TimezoneResolver::from_answer("PDT").expect("PDT should parse");
+        assert_eq!(pdt.label(), "PDT (UTC-07:00 fixed offset)");
+
+        let est = TimezoneResolver::from_answer("EST").expect("EST should parse");
+        assert_eq!(est.label(), "EST (UTC-05:00 fixed offset)");
+
+        let edt = TimezoneResolver::from_answer("EDT").expect("EDT should parse");
+        assert_eq!(edt.label(), "EDT (UTC-04:00 fixed offset)");
+
+        // Numeric offsets with various formats
+        let single_digit_minus = TimezoneResolver::from_answer("-5").expect("-5 should parse");
+        assert!(single_digit_minus.label().contains("-5"));
+
+        let single_digit_plus = TimezoneResolver::from_answer("+2").expect("+2 should parse");
+        assert!(single_digit_plus.label().contains("+2"));
+
+        let utc_offset = TimezoneResolver::from_answer("UTC-5").expect("UTC-5 should parse");
+        assert!(utc_offset.label().contains("-5"));
+
+        let colon_offset = TimezoneResolver::from_answer("-05:00").expect("-05:00 should parse");
+        assert_eq!(colon_offset.label(), "-05:00");
+
+        // Compound abbreviation and offset e.g. "PDT -5"
+        let compound = TimezoneResolver::from_answer("PDT -5").expect("PDT -5 should parse");
+        assert!(compound.label().contains("-5"));
+
+        // Applying offset to naive datetime produces correct UTC
+        let naive = NaiveDate::from_ymd_opt(2026, 11, 20)
+            .unwrap()
+            .and_hms_opt(15, 30, 0)
+            .unwrap();
+        let utc_from_minus_5 = single_digit_minus.apply(naive, "2026-11-20 15:30:00", 1).unwrap();
+        assert_eq!(utc_from_minus_5.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "2026-11-20T20:30:00Z");
+
+        let utc_from_compound = compound.apply(naive, "2026-11-20 15:30:00", 1).unwrap();
+        assert_eq!(utc_from_compound.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "2026-11-20T20:30:00Z");
     }
 }

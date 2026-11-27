@@ -4081,6 +4081,7 @@ pub async fn export_forensic_workbook(
     analyst_name: String,
     files: Option<Vec<FileTarget>>,
     batch_results: Option<Vec<BatchIndicatorResult>>,
+    events: Option<Vec<crate::intel::analyst::CorrelatedTimelineEvent>>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let targets = files.unwrap_or_default();
@@ -4089,6 +4090,7 @@ pub async fn export_forensic_workbook(
             let res = crate::universal_export::export_multi_file_forensic_workbook(
                 &targets,
                 batch_results.as_deref(),
+                events.as_deref(),
                 Path::new(&dest_path),
                 &analyst_name,
             )

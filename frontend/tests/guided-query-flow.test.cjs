@@ -2014,6 +2014,7 @@ test("hunt export buttons separate hunted timeline, searched IOCs, and full case
   // 3. Export Full Case Workbook
   await app.debug.exportBatchForensicWorkbookForTest();
   assert.equal(exportForensicCalls.length, 1, "export_forensic_workbook called");
+  assert.ok(exportForensicCalls[0].events && exportForensicCalls[0].events.length === 1, "export_forensic_workbook receives timeline events");
 });
 
 test("filterGridByIntel switches file and filters Evidence Grid when attack chain is clicked", async () => {
