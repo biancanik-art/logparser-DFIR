@@ -3425,23 +3425,73 @@ pub async fn get_unified_ioc_events(
 pub async fn get_unified_batch_events(
     files: Vec<FileTarget>,
     indicators: Vec<String>,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
 ) -> Result<Vec<analyst::CorrelatedTimelineEvent>, String> {
+    let cap = max_events.or(Some(analyst::MAX_IPC_TIMELINE_EVENTS));
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(analyst::extract_unified_events_for_indicators(&files, &indicators))
+        Ok(analyst::extract_unified_events_for_indicators_windowed(
+            &files,
+            &indicators,
+            from_epoch_ms,
+            to_epoch_ms,
+            cap,
+        )
+        .events)
     })
     .await
     .map_err(|e| format!("get_unified_batch_events join error: {e}"))?
 }
 
 #[tauri::command]
+pub async fn get_unified_batch_events_windowed(
+    files: Vec<FileTarget>,
+    indicators: Vec<String>,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+) -> Result<analyst::WindowedTimelineBatch, String> {
+    let cap = max_events.or(Some(analyst::MAX_IPC_TIMELINE_EVENTS));
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(analyst::extract_unified_events_for_indicators_windowed(
+            &files,
+            &indicators,
+            from_epoch_ms,
+            to_epoch_ms,
+            cap,
+        ))
+    })
+    .await
+    .map_err(|e| format!("get_unified_batch_events_windowed join error: {e}"))?
+}
+
+#[tauri::command]
 pub async fn export_unified_multisheet_xlsx(
     files: Vec<FileTarget>,
-    events: Vec<analyst::CorrelatedTimelineEvent>,
+    events: Option<Vec<analyst::CorrelatedTimelineEvent>>,
     dest_path: String,
+    indicators: Option<Vec<String>>,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
 ) -> Result<export::UnifiedExportSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = std::path::PathBuf::from(&dest_path);
-        export::export_unified_multisheet_xlsx(&files, &events, &path)
+        let resolved_events = match events {
+            Some(ev) if !ev.is_empty() => ev,
+            _ => {
+                let inds = indicators.unwrap_or_default();
+                analyst::extract_unified_events_for_indicators_windowed(
+                    &files,
+                    &inds,
+                    from_epoch_ms,
+                    to_epoch_ms,
+                    None,
+                )
+                .events
+            }
+        };
+        export::export_unified_multisheet_xlsx(&files, &resolved_events, &path)
             .map_err(|e| format!("export_unified_multisheet_xlsx error: {e}"))
     })
     .await
@@ -3673,26 +3723,43 @@ where
                     all_chains.push(chain);
                 }
 
-                // Extract all matched rows for the unified grid
+                // Extract matched rows for the unified grid (capped for IPC safety)
                 let mut matched_row_ids = Vec::new();
-                if let Ok(mut stmt) =
-                    conn.prepare("SELECT DISTINCT row_num FROM _intel_match ORDER BY row_num ASC")
-                {
-                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT row_num FROM _intel_match ORDER BY row_num ASC LIMIT ?1",
+                ) {
+                    if let Ok(rows) = stmt.query_map(
+                        [analyst::MAX_IPC_TIMELINE_EVENTS as i64],
+                        |r| r.get::<_, i64>(0),
+                    ) {
                         for r in rows.flatten() {
                             matched_row_ids.push(r);
                         }
                     }
                 }
 
-                let events = analyst::extract_correlated_events_for_rows(
+                let (events, _) = analyst::extract_correlated_events_for_rows_windowed(
                     &conn,
                     &columns,
                     &matched_row_ids,
                     &file_name,
                     &target.path,
+                    None,
+                    None,
+                    Some(analyst::MAX_IPC_TIMELINE_EVENTS),
                 );
                 all_correlated_events.extend(events);
+                all_correlated_events.sort_by(|a, b| {
+                    match (a.epoch_ms, b.epoch_ms) {
+                        (Some(ea), Some(eb)) => ea.cmp(&eb),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.file_name.cmp(&b.file_name).then(a.row_num.cmp(&b.row_num)),
+                    }
+                });
+                if all_correlated_events.len() > analyst::MAX_IPC_TIMELINE_EVENTS {
+                    all_correlated_events.truncate(analyst::MAX_IPC_TIMELINE_EVENTS);
+                }
             }
             Err(e) => {
                 file_breakdowns.push(FileIntelBreakdown {
@@ -3742,6 +3809,174 @@ where
         chains: all_chains,
         correlated_events: all_correlated_events,
     })
+}
+
+pub fn load_cached_intel_matches_internal(
+    files: Vec<FileTarget>,
+) -> Result<Option<MultiFileIntelSummary>, String> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+
+    let file_total = files.len();
+    let mut total_files_scanned = 0;
+    let mut total_rows_scanned: i64 = 0;
+    let mut total_match_count: i64 = 0;
+    let mut total_matched_rows: i64 = 0;
+
+    let mut file_breakdowns = Vec::with_capacity(file_total);
+    let mut aggregated_tactics: HashMap<String, matcher::IntelCountSummary> = HashMap::new();
+    let mut aggregated_techniques: HashMap<String, matcher::IntelCountSummary> = HashMap::new();
+    let mut all_chains = Vec::new();
+    let mut all_correlated_events = Vec::new();
+
+    for target in files {
+        let file_name = Path::new(&target.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.path.clone());
+        let (_sheet_name, db_path) = match target.ensure_cached_db() {
+            Ok(pair) => pair,
+            Err(_) => return Ok(None),
+        };
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let conn = match db::open(&db_path) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let columns = match db::load_columns(&conn) {
+            Ok(cols) => cols,
+            Err(_) => return Ok(None),
+        };
+        let summary = match matcher::load_cached_scan_summary(&conn) {
+            Ok(Some(s)) => s,
+            _ => return Ok(None),
+        };
+
+        total_files_scanned += 1;
+        total_rows_scanned += summary.rows_scanned;
+        total_match_count += summary.match_count;
+        total_matched_rows += summary.matched_rows;
+
+        let top_tactics: Vec<String> =
+            summary.tactics.iter().take(3).map(|t| t.name.clone()).collect();
+
+        file_breakdowns.push(FileIntelBreakdown {
+            file_name: file_name.clone(),
+            path: target.path.clone(),
+            sheet: target.sheet.clone(),
+            rows_scanned: summary.rows_scanned,
+            match_count: summary.match_count,
+            matched_rows: summary.matched_rows,
+            top_tactics,
+            error: None,
+        });
+
+        for tactic in summary.tactics {
+            let entry = aggregated_tactics.entry(tactic.id.clone()).or_insert_with(|| {
+                matcher::IntelCountSummary {
+                    id: tactic.id.clone(),
+                    name: tactic.name.clone(),
+                    match_count: 0,
+                    row_count: 0,
+                }
+            });
+            entry.match_count += tactic.match_count;
+            entry.row_count += tactic.row_count;
+        }
+
+        for tech in summary.techniques {
+            let entry = aggregated_techniques.entry(tech.id.clone()).or_insert_with(|| {
+                matcher::IntelCountSummary {
+                    id: tech.id.clone(),
+                    name: tech.name.clone(),
+                    match_count: 0,
+                    row_count: 0,
+                }
+            });
+            entry.match_count += tech.match_count;
+            entry.row_count += tech.row_count;
+        }
+
+        for mut chain in summary.chains {
+            chain.file_path = Some(target.path.clone());
+            chain.file_name = Some(file_name.clone());
+            all_chains.push(chain);
+        }
+
+        let mut matched_row_ids = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT row_num FROM _intel_match ORDER BY row_num ASC LIMIT ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(
+                [analyst::MAX_IPC_TIMELINE_EVENTS as i64],
+                |r| r.get::<_, i64>(0),
+            ) {
+                for r in rows.flatten() {
+                    matched_row_ids.push(r);
+                }
+            }
+        }
+
+        let (events, _) = analyst::extract_correlated_events_for_rows_windowed(
+            &conn,
+            &columns,
+            &matched_row_ids,
+            &file_name,
+            &target.path,
+            None,
+            None,
+            Some(analyst::MAX_IPC_TIMELINE_EVENTS),
+        );
+        all_correlated_events.extend(events);
+        all_correlated_events.sort_by(|a, b| {
+            match (a.epoch_ms, b.epoch_ms) {
+                (Some(ea), Some(eb)) => ea.cmp(&eb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.file_name.cmp(&b.file_name).then(a.row_num.cmp(&b.row_num)),
+            }
+        });
+        if all_correlated_events.len() > analyst::MAX_IPC_TIMELINE_EVENTS {
+            all_correlated_events.truncate(analyst::MAX_IPC_TIMELINE_EVENTS);
+        }
+    }
+
+    let mut tactics: Vec<matcher::IntelCountSummary> = aggregated_tactics.into_values().collect();
+    tactics.sort_by(|a, b| b.match_count.cmp(&a.match_count));
+
+    let mut techniques: Vec<matcher::IntelCountSummary> = aggregated_techniques.into_values().collect();
+    techniques.sort_by(|a, b| b.match_count.cmp(&a.match_count));
+
+    for (index, chain) in all_chains.iter_mut().enumerate() {
+        chain.chain_id = (index as i64) + 1;
+    }
+
+    Ok(Some(MultiFileIntelSummary {
+        total_files_scanned,
+        total_rows_scanned,
+        total_match_count,
+        total_matched_rows,
+        rows_scanned: total_rows_scanned,
+        match_count: total_match_count,
+        matched_rows: total_matched_rows,
+        file_breakdowns,
+        tactics,
+        techniques,
+        chains: all_chains,
+        correlated_events: all_correlated_events,
+    }))
+}
+
+#[tauri::command]
+pub async fn load_cached_intel_matches(
+    files: Vec<FileTarget>,
+) -> Result<Option<MultiFileIntelSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || load_cached_intel_matches_internal(files))
+        .await
+        .map_err(|e| format!("load_cached_intel_matches join error: {e}"))?
 }
 
 #[tauri::command]
@@ -4082,15 +4317,40 @@ pub async fn export_forensic_workbook(
     files: Option<Vec<FileTarget>>,
     batch_results: Option<Vec<BatchIndicatorResult>>,
     events: Option<Vec<crate::intel::analyst::CorrelatedTimelineEvent>>,
+    indicators: Option<Vec<String>>,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let targets = files.unwrap_or_default();
     if !targets.is_empty() {
         tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+            let resolved_events = match events {
+                Some(ev) if !ev.is_empty() => Some(ev),
+                _ if indicators.as_ref().map_or(false, |v| !v.is_empty())
+                    || from_epoch_ms.is_some()
+                    || to_epoch_ms.is_some() =>
+                {
+                    let inds = indicators.unwrap_or_default();
+                    let batch = analyst::extract_unified_events_for_indicators_windowed(
+                        &targets,
+                        &inds,
+                        from_epoch_ms,
+                        to_epoch_ms,
+                        None,
+                    );
+                    if batch.events.is_empty() {
+                        None
+                    } else {
+                        Some(batch.events)
+                    }
+                }
+                _ => None,
+            };
             let res = crate::universal_export::export_multi_file_forensic_workbook(
                 &targets,
                 batch_results.as_deref(),
-                events.as_deref(),
+                resolved_events.as_deref(),
                 Path::new(&dest_path),
                 &analyst_name,
             )

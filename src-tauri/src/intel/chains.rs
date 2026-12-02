@@ -58,7 +58,16 @@ struct ChainEvent {
 pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelChainSummary>> {
     let host_column = detect_host_column(conn)?;
     let user_column = detect_user_column(conn)?;
-    let has_row_time = table_exists(conn, "_row_time")?;
+    // Only treat _row_time as active when the table exists AND actually holds parsed rows.
+    // An empty _row_time table (e.g. left behind by a failed/interrupted normalization) must
+    // not cause every matched event to be discarded as unparseable.
+    let mut has_row_time = table_exists(conn, "_row_time")?
+        && conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM _row_time LIMIT 1)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            != 0;
 
     let host_select = match &host_column {
         Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
@@ -109,6 +118,13 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
                 epoch_ms: row.get(7)?,
             });
         }
+    }
+
+    if has_row_time && !events.is_empty() && !events.iter().any(|e| e.epoch_ms.is_some()) {
+        // None of the matched rows had a parsed timestamp in _row_time; fall back to
+        // non-temporal host/user grouping (with null start/end timestamps) rather than
+        // dropping all threat matches.
+        has_row_time = false;
     }
 
     let mut groups: HashMap<Option<String>, Vec<ChainEvent>> = HashMap::new();
@@ -249,6 +265,49 @@ pub fn publish_chains(conn: &Connection, chains: &[IntelChainSummary]) -> Result
         ])?;
     }
     Ok(())
+}
+
+/// Loads previously published chains from `_intel_chain` so restarting the app restores
+/// correlated attack chains immediately without forcing a destructive re-scan.
+pub fn load_published_chains(conn: &Connection) -> Result<Vec<IntelChainSummary>> {
+    if !table_exists(conn, "_intel_chain")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT chain_id, host, user, start_epoch_ms, end_epoch_ms, first_row, last_row,
+                tactic_count, event_count, row_count, score,
+                tactic_names, technique_names, sample_rows
+         FROM _intel_chain
+         ORDER BY chain_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let tactic_json: String = row.get(11)?;
+        let technique_json: String = row.get(12)?;
+        let sample_json: String = row.get(13)?;
+        Ok(IntelChainSummary {
+            chain_id: row.get(0)?,
+            host: row.get(1)?,
+            user: row.get(2)?,
+            start_epoch_ms: row.get(3)?,
+            end_epoch_ms: row.get(4)?,
+            first_row: row.get(5)?,
+            last_row: row.get(6)?,
+            tactic_count: row.get(7)?,
+            event_count: row.get(8)?,
+            row_count: row.get(9)?,
+            score: row.get(10)?,
+            tactic_names: serde_json::from_str(&tactic_json).unwrap_or_default(),
+            technique_names: serde_json::from_str(&technique_json).unwrap_or_default(),
+            sample_rows: serde_json::from_str(&sample_json).unwrap_or_default(),
+            file_path: None,
+            file_name: None,
+        })
+    })?;
+    let mut chains = Vec::new();
+    for item in rows {
+        chains.push(item?);
+    }
+    Ok(chains)
 }
 
 /// The chain grouping host column: the examiner's (or detector's) non-rejected `host`

@@ -127,7 +127,9 @@ logparser-DFIR/
 
 | Commit | Version / Tag | Description & Scope |
 | :--- | :--- | :--- |
-| `HEAD` | **v0.3.9** *(Current)* | **fix(export, intel):** Prevent Excel row/col limits crash (1,048,576 x 16,384), populate Master Timeline in Full Case Workbook with active hunted events, and support flexible timezone offsets (`PDT -5`, `-5`, `EST`, etc.). |
+| `HEAD` | **v0.3.9** *(Current)* | **fix(hunt, intel):** Push Targeted Hunt & Master Timeline date windows into SQLite (`idx_row_time_epoch`), bound WebView2 IPC payloads (`25,000` UI cap with full uncapped Rust-side Excel export), fix `To (UTC)` end-of-day parsing, prevent empty `_row_time` tables from wiping attack chains, and restore persisted Threat Enrichment chains across restarts. |
+| `fc44f1e` | **v0.3.9** | **feat(ai):** Add Google Gemma 4 12B Instruct (`gemma4-12b`) to offline local model registry. |
+| `58a07ef` | **v0.3.9** | **fix(export, intel):** Prevent Excel row/col limits crash (1,048,576 x 16,384), populate Master Timeline in Full Case Workbook with active hunted events, and support flexible timezone offsets (`PDT -5`, `-5`, `EST`, etc.). |
 | `3d029aa` | **v0.3.9** | **fix(intel):** Correlated Attack Chains evidence visibility in Evidence Grid, provenance tracking (`filePath`/`fileName`), race condition mitigation, and sample rows expansion to 1,000. |
 | `ea76f69` | **v0.3.9** | **feat(export):** Decoupled tripartite export architecture: Hunted Timeline (.xlsx), Searched IOCs (.xlsx), and Full Case Forensic Workbook (.xlsx). |
 | `1a94f09` | **v0.3.9** | **feat(ai):** Multi-model local offline AI registry (Mistral, Granite, GPT-OSS), chunked analysis pipeline, uncapped master timeline export. |

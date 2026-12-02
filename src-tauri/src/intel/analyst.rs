@@ -1883,19 +1883,131 @@ fn build_hunt_section(
     })
 }
 
+pub const MAX_IPC_TIMELINE_EVENTS: usize = 25_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowedTimelineBatch {
+    pub events: Vec<CorrelatedTimelineEvent>,
+    pub total_matched: usize,
+    pub truncated: bool,
+    pub max_events: usize,
+    pub scanned_files: usize,
+}
+
+fn epoch_matches_window(
+    epoch_ms: Option<i64>,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+) -> bool {
+    if from_epoch_ms.is_none() && to_epoch_ms.is_none() {
+        return true;
+    }
+    let Some(ep) = epoch_ms else {
+        return false;
+    };
+    if let Some(from) = from_epoch_ms {
+        if ep < from {
+            return false;
+        }
+    }
+    if let Some(to) = to_epoch_ms {
+        if ep > to {
+            return false;
+        }
+    }
+    true
+}
+
 fn find_matching_timeline_rows(
     conn: &Connection,
     keywords: &[String],
     columns: &[ColumnMeta],
 ) -> Result<Vec<i64>> {
+    let (rows, _) = find_matching_timeline_rows_bounded(conn, keywords, columns, None, None, None)?;
+    Ok(rows)
+}
+
+fn find_matching_timeline_rows_bounded(
+    conn: &Connection,
+    keywords: &[String],
+    columns: &[ColumnMeta],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+) -> Result<(Vec<i64>, Option<usize>)> {
+    let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
     if keywords.is_empty() {
+        let has_time = row_time_available(conn)?;
+        if has_window && has_time {
+            // Use idx_row_time_epoch directly so large files only touch the requested date range.
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM _row_time
+                 WHERE (?1 IS NULL OR epoch_ms >= ?1)
+                   AND (?2 IS NULL OR epoch_ms <= ?2)",
+                rusqlite::params![from_epoch_ms, to_epoch_ms],
+                |r| r.get(0),
+            )?;
+            let rows: Vec<i64> = if let Some(cap) = max_events {
+                let mut stmt = conn.prepare(
+                    "SELECT row_num FROM _row_time
+                     WHERE (?1 IS NULL OR epoch_ms >= ?1)
+                       AND (?2 IS NULL OR epoch_ms <= ?2)
+                     ORDER BY epoch_ms ASC, row_num ASC
+                     LIMIT ?3",
+                )?;
+                let res = stmt
+                    .query_map(rusqlite::params![from_epoch_ms, to_epoch_ms, cap as i64], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                res
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT row_num FROM _row_time
+                     WHERE (?1 IS NULL OR epoch_ms >= ?1)
+                       AND (?2 IS NULL OR epoch_ms <= ?2)
+                     ORDER BY epoch_ms ASC, row_num ASC",
+                )?;
+                let res = stmt
+                    .query_map(rusqlite::params![from_epoch_ms, to_epoch_ms], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                res
+            };
+            return Ok((rows, Some(total.max(0) as usize)));
+        }
+
+        if !has_window {
+            if let Some(cap) = max_events {
+                let total: i64 = conn.query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0))?;
+                let rows: Vec<i64> = if has_time {
+                    let mut stmt = conn.prepare(
+                        "SELECT r.row_num
+                         FROM rows r
+                         LEFT JOIN _row_time rt ON rt.row_num = r.row_num
+                         ORDER BY COALESCE(rt.epoch_ms, 9223372036854775807) ASC, r.row_num ASC
+                         LIMIT ?1",
+                    )?;
+                    let res = stmt
+                        .query_map([cap as i64], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    res
+                } else {
+                    let mut stmt = conn.prepare("SELECT row_num FROM rows ORDER BY row_num ASC LIMIT ?1")?;
+                    let res = stmt
+                        .query_map([cap as i64], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    res
+                };
+                return Ok((rows, Some(total.max(0) as usize)));
+            }
+        }
+
         // Query rows directly so chronological timeline events are never silently
         // restricted by prior threat scans or persisted _intel_match tables.
         let mut stmt = conn.prepare("SELECT row_num FROM rows ORDER BY row_num ASC")?;
         let rows: Vec<i64> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        return Ok(rows);
+        return Ok((rows, None));
     }
 
     let mut row_set = std::collections::BTreeSet::new();
@@ -1949,7 +2061,7 @@ fn find_matching_timeline_rows(
         }
     }
 
-    Ok(row_set.into_iter().collect())
+    Ok((row_set.into_iter().collect(), None))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2695,11 +2807,28 @@ pub fn extract_correlated_events_for_rows(
     file_name: &str,
     file_path: &str,
 ) -> Vec<CorrelatedTimelineEvent> {
+    let (events, _) = extract_correlated_events_for_rows_windowed(
+        conn, columns, row_ids, file_name, file_path, None, None, None,
+    );
+    events
+}
+
+pub fn extract_correlated_events_for_rows_windowed(
+    conn: &rusqlite::Connection,
+    columns: &[db::ColumnMeta],
+    row_ids: &[i64],
+    file_name: &str,
+    file_path: &str,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+) -> (Vec<CorrelatedTimelineEvent>, usize) {
     if row_ids.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let has_time = row_time_available(conn).unwrap_or(false);
+    let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
     let roles = load_active_roles(conn).unwrap_or_default();
     let role_map: HashMap<String, String> = roles.into_iter().collect();
     let resolved = resolve_timeline_columns(columns, &role_map);
@@ -2708,12 +2837,39 @@ pub fn extract_correlated_events_for_rows(
         "CREATE TEMP TABLE IF NOT EXISTS _timeline_temp (row_num INTEGER PRIMARY KEY)",
         [],
     );
-    let _ = conn.execute("DELETE FROM _timeline_temp", []);
+    // Batch temp inserts inside a SAVEPOINT so large hunts do not trigger one fsync per row.
+    let _ = conn.execute_batch("SAVEPOINT _lp_timeline_tmp; DELETE FROM _timeline_temp;");
     if let Ok(mut insert_stmt) =
         conn.prepare("INSERT OR IGNORE INTO _timeline_temp (row_num) VALUES (?1)")
     {
         for r in row_ids {
             let _ = insert_stmt.execute([r]);
+        }
+    }
+    let _ = conn.execute_batch("RELEASE SAVEPOINT _lp_timeline_tmp;");
+
+    // Compute exact file-level matched count up front when _row_time is available so we can
+    // apply SQL LIMIT without losing the true total match count.
+    let mut sql_total_matched: Option<usize> = None;
+    if has_time {
+        if has_window {
+            if let Ok(cnt) = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM _timeline_temp t
+                 JOIN _row_time rt ON rt.row_num = t.row_num
+                 WHERE (?1 IS NULL OR rt.epoch_ms >= ?1)
+                   AND (?2 IS NULL OR rt.epoch_ms <= ?2)",
+                rusqlite::params![from_epoch_ms, to_epoch_ms],
+                |r| r.get::<_, i64>(0),
+            ) {
+                let c = cnt.max(0) as usize;
+                sql_total_matched = Some(c);
+                if c == 0 {
+                    return (Vec::new(), 0);
+                }
+            }
+        } else {
+            sql_total_matched = Some(row_ids.len());
         }
     }
 
@@ -2753,20 +2909,42 @@ pub fn extract_correlated_events_for_rows(
         select_sql.push_str(&format!(", r.{}", db::quote_ident(c)));
     }
 
-    let query = if has_time {
+    let limit_clause = if let Some(cap) = max_events {
+        // When !has_time && has_window, we must scan rows to parse raw timestamps & filter
+        // before applying the cap; otherwise SQL LIMIT avoids materializing excess rows.
+        if has_time || !has_window {
+            format!(" LIMIT {cap}")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let query = if has_time && has_window {
+        format!(
+            "SELECT r.row_num, rt.epoch_ms, rt.utc_text {select_sql}
+             FROM _timeline_temp t
+             JOIN rows r ON r.row_num = t.row_num
+             JOIN _row_time rt ON rt.row_num = r.row_num
+             WHERE (?1 IS NULL OR rt.epoch_ms >= ?1)
+               AND (?2 IS NULL OR rt.epoch_ms <= ?2)
+             ORDER BY rt.epoch_ms ASC, r.row_num ASC{limit_clause}"
+        )
+    } else if has_time {
         format!(
             "SELECT r.row_num, rt.epoch_ms, rt.utc_text {select_sql}
              FROM _timeline_temp t
              JOIN rows r ON r.row_num = t.row_num
              LEFT JOIN _row_time rt ON rt.row_num = r.row_num
-             ORDER BY COALESCE(rt.epoch_ms, 9223372036854775807) ASC, r.row_num ASC"
+             ORDER BY COALESCE(rt.epoch_ms, 9223372036854775807) ASC, r.row_num ASC{limit_clause}"
         )
     } else {
         format!(
             "SELECT r.row_num, NULL, NULL {select_sql}
              FROM _timeline_temp t
              JOIN rows r ON r.row_num = t.row_num
-             ORDER BY r.row_num ASC"
+             ORDER BY r.row_num ASC{limit_clause}"
         )
     };
 
@@ -2806,128 +2984,141 @@ pub fn extract_correlated_events_for_rows(
     }
 
     let mut events = Vec::new();
+    let mut fallback_matched_count: usize = 0;
+
     if let Ok(mut stmt) = conn.prepare(&query) {
-        let rows_res = stmt.query_map([], |r| {
-            let epoch_ms: Option<i64> = r.get(1)?;
-            let utc_text: Option<String> = r.get(2)?;
+        let mut rows_iter = if has_time && has_window {
+            stmt.query(rusqlite::params![from_epoch_ms, to_epoch_ms])
+        } else {
+            stmt.query([])
+        };
 
-            let get_col = |col_opt: &Option<String>| -> Option<String> {
-                col_opt.as_ref().and_then(|c| {
-                    col_idx_map.get(c).and_then(|&idx| r.get::<_, Option<String>>(idx).ok().flatten())
-                })
-            };
+        if let Ok(ref mut rows) = rows_iter {
+            while let Ok(Some(r)) = rows.next() {
+                let row_num: i64 = match r.get(0) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let epoch_ms: Option<i64> = r.get(1).ok().flatten();
+                let utc_text: Option<String> = r.get(2).ok().flatten();
 
-            let raw_time = get_col(&resolved.raw_time_col);
-            let user = get_col(&resolved.user_col);
-            let host_raw = get_col(&resolved.host_col);
-            let ip_raw = get_col(&resolved.ip_col);
-            let action_raw = get_col(&resolved.action_col);
-            let method = get_col(&resolved.method_col);
-            let status = get_col(&resolved.status_col);
-            let substatus = get_col(&resolved.substatus_col);
-            let uri = get_col(&resolved.uri_col);
-            let query_param = get_col(&resolved.query_col);
-            let bytes = get_col(&resolved.bytes_col);
-            let user_agent = get_col(&resolved.user_agent_col);
-            let referer = get_col(&resolved.referer_col);
-            let detail = get_col(&resolved.detail_col);
+                let get_col = |col_opt: &Option<String>| -> Option<String> {
+                    col_opt.as_ref().and_then(|c| {
+                        col_idx_map.get(c).and_then(|&idx| r.get::<_, Option<String>>(idx).ok().flatten())
+                    })
+                };
 
-            let mut final_epoch = epoch_ms;
-            let mut final_utc = utc_text;
-            if final_epoch.is_none() && raw_time.is_some() {
-                let (fe, fu) = time::parse_flexible_timestamp(raw_time.as_ref().unwrap(), true);
-                if fe.is_some() {
-                    final_epoch = fe;
-                }
-                if fu.is_some() {
-                    final_utc = fu;
-                }
-            }
-            let host = format_combined_host_ip(host_raw.as_deref(), ip_raw.as_deref());
-
-            // Normalize action for HTTP / API / web requests (e.g., "POST /uploads/shell.php")
-            let action = match (method.as_deref(), uri.as_deref(), action_raw.as_deref()) {
-                (Some(m), Some(u), Some(a))
-                    if a.eq_ignore_ascii_case(m) || a == u || a == "event recorded" =>
-                {
-                    Some(format!("{m} {u}"))
-                }
-                (Some(m), Some(u), None) => Some(format!("{m} {u}")),
-                _ => action_raw,
-            };
-
-            let details = synthesize_event_details(
-                status.as_deref(),
-                method.as_deref(),
-                uri.as_deref(),
-                query_param.as_deref(),
-                bytes.as_deref(),
-                user_agent.as_deref(),
-                referer.as_deref(),
-                substatus.as_deref(),
-                detail.as_deref(),
-            );
-
-            let mut raw_fields: HashMap<String, String> = HashMap::new();
-            for c in columns {
-                if let Some(&idx) = col_idx_map.get(&c.sql_name) {
-                    if let Ok(Some(val)) = r.get::<_, Option<String>>(idx) {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            raw_fields.insert(c.original_name.clone(), trimmed.to_string());
-                        }
+                let raw_time = get_col(&resolved.raw_time_col);
+                let mut final_epoch = epoch_ms;
+                let mut final_utc = utc_text;
+                if final_epoch.is_none() && raw_time.is_some() {
+                    let (fe, fu) = time::parse_flexible_timestamp(raw_time.as_ref().unwrap(), true);
+                    if fe.is_some() {
+                        final_epoch = fe;
+                    }
+                    if fu.is_some() {
+                        final_utc = fu;
                     }
                 }
-            }
 
-            if let Some(raw_ev) = raw_fields.get("raw_evidence").cloned() {
-                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw_ev) {
-                    for (k, v) in map {
-                        if !raw_fields.contains_key(&k) {
-                            let s = match v {
-                                serde_json::Value::String(st) => st,
-                                other => other.to_string(),
-                            };
-                            let trimmed = s.trim();
+                // Filter BEFORE allocating raw_fields or parsing raw_evidence JSON.
+                if !has_time && has_window && !epoch_matches_window(final_epoch, from_epoch_ms, to_epoch_ms) {
+                    continue;
+                }
+
+                fallback_matched_count += 1;
+                if let Some(cap) = max_events {
+                    if events.len() >= cap {
+                        continue;
+                    }
+                }
+
+                let user = get_col(&resolved.user_col);
+                let host_raw = get_col(&resolved.host_col);
+                let ip_raw = get_col(&resolved.ip_col);
+                let action_raw = get_col(&resolved.action_col);
+                let method = get_col(&resolved.method_col);
+                let status = get_col(&resolved.status_col);
+                let substatus = get_col(&resolved.substatus_col);
+                let uri = get_col(&resolved.uri_col);
+                let query_param = get_col(&resolved.query_col);
+                let bytes = get_col(&resolved.bytes_col);
+                let user_agent = get_col(&resolved.user_agent_col);
+                let referer = get_col(&resolved.referer_col);
+                let detail = get_col(&resolved.detail_col);
+
+                let host = format_combined_host_ip(host_raw.as_deref(), ip_raw.as_deref());
+
+                // Normalize action for HTTP / API / web requests (e.g., "POST /uploads/shell.php")
+                let action = match (method.as_deref(), uri.as_deref(), action_raw.as_deref()) {
+                    (Some(m), Some(u), Some(a))
+                        if a.eq_ignore_ascii_case(m) || a == u || a == "event recorded" =>
+                    {
+                        Some(format!("{m} {u}"))
+                    }
+                    (Some(m), Some(u), None) => Some(format!("{m} {u}")),
+                    _ => action_raw,
+                };
+
+                let details = synthesize_event_details(
+                    status.as_deref(),
+                    method.as_deref(),
+                    uri.as_deref(),
+                    query_param.as_deref(),
+                    bytes.as_deref(),
+                    user_agent.as_deref(),
+                    referer.as_deref(),
+                    substatus.as_deref(),
+                    detail.as_deref(),
+                );
+
+                let mut raw_fields: HashMap<String, String> = HashMap::new();
+                for c in columns {
+                    if let Some(&idx) = col_idx_map.get(&c.sql_name) {
+                        if let Ok(Some(val)) = r.get::<_, Option<String>>(idx) {
+                            let trimmed = val.trim();
                             if !trimmed.is_empty() {
-                                raw_fields.insert(k, trimmed.to_string());
+                                raw_fields.insert(c.original_name.clone(), trimmed.to_string());
                             }
                         }
                     }
                 }
-            }
 
-            Ok((
-                r.get::<_, i64>(0)?,
-                final_epoch,
-                final_utc,
-                user,
-                host,
-                action,
-                details,
-                raw_fields,
-            ))
-        });
-        if let Ok(rows) = rows_res {
-            for r in rows.flatten() {
-                let row_num = r.0;
+                if let Some(raw_ev) = raw_fields.get("raw_evidence").cloned() {
+                    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw_ev) {
+                        for (k, v) in map {
+                            if !raw_fields.contains_key(&k) {
+                                let s = match v {
+                                    serde_json::Value::String(st) => st,
+                                    other => other.to_string(),
+                                };
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    raw_fields.insert(k, trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let tags = intel_map.get(&row_num).cloned().unwrap_or_default();
                 events.push(CorrelatedTimelineEvent {
                     row_num,
                     file_name: file_name.to_string(),
                     path: file_path.to_string(),
-                    epoch_ms: r.1,
-                    utc_text: r.2,
-                    user: r.3,
-                    host: r.4,
-                    action: r.5,
-                    details: r.6,
+                    epoch_ms: final_epoch,
+                    utc_text: final_utc,
+                    user,
+                    host,
+                    action,
+                    details,
                     mitre_tags: tags,
-                    raw_fields: r.7,
+                    raw_fields,
                 });
             }
         }
     }
+
     events.sort_by(|a, b| {
         match (a.epoch_ms, b.epoch_ms) {
             (Some(ea), Some(eb)) => ea.cmp(&eb).then_with(|| a.row_num.cmp(&b.row_num)),
@@ -2936,14 +3127,28 @@ pub fn extract_correlated_events_for_rows(
             (None, None) => a.row_num.cmp(&b.row_num),
         }
     });
-    events
+
+    let total_matched = sql_total_matched.unwrap_or(fallback_matched_count).max(events.len());
+    (events, total_matched)
 }
 
 pub fn collect_events_across_files(
     targets: &[FileTarget],
     keywords: &[String],
 ) -> (Vec<CorrelatedTimelineEvent>, usize) {
+    let batch = collect_events_across_files_windowed(targets, keywords, None, None, None);
+    (batch.events, batch.scanned_files)
+}
+
+pub fn collect_events_across_files_windowed(
+    targets: &[FileTarget],
+    keywords: &[String],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+) -> WindowedTimelineBatch {
     let mut all_events: Vec<CorrelatedTimelineEvent> = Vec::new();
+    let mut total_matched: usize = 0;
     let mut scanned_count = 0;
 
     for target in targets {
@@ -2970,43 +3175,69 @@ pub fn collect_events_across_files(
             Err(_) => continue,
         };
 
-        // If _row_time table doesn't exist, try quick timestamp normalization
+        // If _row_time table doesn't exist or has no rows, try quick timestamp normalization
         if !row_time_available(&conn).unwrap_or(false) {
             let _ = time::normalize_timestamp_column_with_options(&mut conn, &columns, Some("UTC"), Some("month_first"));
         }
 
-        let row_ids = match find_matching_timeline_rows(&conn, keywords, &columns) {
-            Ok(ids) => ids,
+        let (row_ids, precomputed_total) = match find_matching_timeline_rows_bounded(
+            &conn,
+            keywords,
+            &columns,
+            from_epoch_ms,
+            to_epoch_ms,
+            max_events,
+        ) {
+            Ok(res) => res,
             Err(_) => continue,
         };
 
-        if row_ids.is_empty() {
+        if row_ids.is_empty() && precomputed_total.unwrap_or(0) == 0 {
             continue;
         }
 
         scanned_count += 1;
 
-        let events = extract_correlated_events_for_rows(
+        let (events, extracted_total) = extract_correlated_events_for_rows_windowed(
             &conn,
             &columns,
             &row_ids,
             &file_name,
             &target.path,
+            from_epoch_ms,
+            to_epoch_ms,
+            max_events,
         );
+        let file_total = precomputed_total.unwrap_or(extracted_total).max(events.len());
+        total_matched += file_total;
         all_events.extend(events);
+
+        // Keep chronological order and bounded memory across files after each file merge.
+        all_events.sort_by(|a, b| {
+            match (a.epoch_ms, b.epoch_ms) {
+                (Some(ea), Some(eb)) => ea.cmp(&eb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.file_name.cmp(&b.file_name).then(a.row_num.cmp(&b.row_num)),
+            }
+        });
+        if let Some(cap) = max_events {
+            if all_events.len() > cap {
+                all_events.truncate(cap);
+            }
+        }
     }
 
-    // Sort all events chronologically across all files
-    all_events.sort_by(|a, b| {
-        match (a.epoch_ms, b.epoch_ms) {
-            (Some(ea), Some(eb)) => ea.cmp(&eb),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.file_name.cmp(&b.file_name).then(a.row_num.cmp(&b.row_num)),
-        }
-    });
+    let effective_cap = max_events.unwrap_or(total_matched);
+    let truncated = max_events.map_or(false, |cap| total_matched > cap || all_events.len() < total_matched);
 
-    (all_events, scanned_count)
+    WindowedTimelineBatch {
+        events: all_events,
+        total_matched,
+        truncated,
+        max_events: effective_cap,
+        scanned_files: scanned_count,
+    }
 }
 
 pub fn extract_unified_events_for_ioc(
@@ -3018,21 +3249,49 @@ pub fn extract_unified_events_for_ioc(
         return Vec::new();
     }
     let keywords = vec![clean.to_string()];
-    let (events, _) = collect_events_across_files(targets, &keywords);
-    events
+    let batch = collect_events_across_files_windowed(
+        targets,
+        &keywords,
+        None,
+        None,
+        Some(MAX_IPC_TIMELINE_EVENTS),
+    );
+    batch.events
 }
 
 pub fn extract_unified_events_for_indicators(
     targets: &[FileTarget],
     indicators: &[String],
 ) -> Vec<CorrelatedTimelineEvent> {
+    extract_unified_events_for_indicators_windowed(
+        targets,
+        indicators,
+        None,
+        None,
+        Some(MAX_IPC_TIMELINE_EVENTS),
+    )
+    .events
+}
+
+pub fn extract_unified_events_for_indicators_windowed(
+    targets: &[FileTarget],
+    indicators: &[String],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+) -> WindowedTimelineBatch {
     let clean_indicators: Vec<String> = indicators
         .iter()
         .map(|i| i.trim().to_string())
         .filter(|i| !i.is_empty())
         .collect();
-    let (events, _) = collect_events_across_files(targets, &clean_indicators);
-    events
+    collect_events_across_files_windowed(
+        targets,
+        &clean_indicators,
+        from_epoch_ms,
+        to_epoch_ms,
+        max_events,
+    )
 }
 
 pub fn multi_file_timeline(
@@ -4230,6 +4489,79 @@ mod tests {
         assert!(d2.contains("[403 Forbidden]"), "ev2 must have 403 Forbidden badge: {d2}");
         assert!(!d2.contains("query=-"), "ev2 must not display empty hyphen query: {d2}");
         assert!(d2.contains("bytes=240"), "ev2 must have bytes: {d2}");
+    }
+
+    #[test]
+    fn test_windowed_timeline_filters_in_sqlite_and_bounds_ipc_with_exact_count() {
+        let conn = Connection::open_in_memory().unwrap();
+        let cols = vec![
+            ColumnMeta {
+                sql_name: "ts".to_string(),
+                original_name: "Timestamp".to_string(),
+                col_index: 0,
+                inferred_type: "text".to_string(),
+            },
+            ColumnMeta {
+                sql_name: "msg".to_string(),
+                original_name: "Message".to_string(),
+                col_index: 1,
+                inferred_type: "text".to_string(),
+            },
+        ];
+        db::create_schema(&conn, &cols).unwrap();
+        db::create_row_time_table(&conn).unwrap();
+
+        let nov25 = 1_795_564_800_000_i64; // 2026-11-25T00:00:00Z
+        let nov26_start = 1_795_651_200_000_i64; // 2026-11-26T00:00:00Z
+        let nov26_end = 1_795_737_599_999_i64; // 2026-11-26T23:59:59.999Z
+        let nov27 = 1_795_737_600_000_i64; // 2026-11-27T00:00:00Z
+
+        for i in 1_i64..=10 {
+            let (ts_str, ep) = if i <= 2 {
+                ("2026-11-25T10:00:00Z", nov25 + i * 1000)
+            } else if i <= 8 {
+                ("2026-11-26T12:00:00Z", nov26_start + i * 1000)
+            } else {
+                ("2026-11-27T01:00:00Z", nov27 + i * 1000)
+            };
+            conn.execute(
+                "INSERT INTO rows (row_num, ts, msg) VALUES (?1, ?2, ?3)",
+                rusqlite::params![i, ts_str, format!("event_{i}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (?1, ?2, ?3, ?3, 'parsed')",
+                rusqlite::params![i, ep, ts_str],
+            )
+            .unwrap();
+        }
+
+        // Bounded index query for 2026-11-26 with cap=3 returns 3 earliest rows + exact total=6
+        let (ids, precomputed_total) = find_matching_timeline_rows_bounded(
+            &conn,
+            &[],
+            &cols,
+            Some(nov26_start),
+            Some(nov26_end),
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(precomputed_total, Some(6));
+        assert_eq!(ids, vec![3, 4, 5]);
+
+        let (events, total) = extract_correlated_events_for_rows_windowed(
+            &conn,
+            &cols,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "test.csv",
+            "C:/logs/test.csv",
+            Some(nov26_start),
+            Some(nov26_end),
+            Some(3),
+        );
+        assert_eq!(total, 6, "exact window match count must be preserved under IPC cap");
+        assert_eq!(events.len(), 3, "extracted events must obey IPC cap");
+        assert_eq!(events.iter().map(|e| e.row_num).collect::<Vec<_>>(), vec![3, 4, 5]);
     }
 }
 

@@ -538,6 +538,111 @@ fn scan_with_compiled_library(
     })
 }
 
+/// Restores a previously completed threat enrichment scan (including `_intel_match` counts
+/// and persisted `_intel_chain` attack chains) from the SQLite cache without re-scanning.
+pub fn load_cached_scan_summary(conn: &Connection) -> Result<Option<IntelScanSummary>> {
+    let has_table = |name: &str| -> Result<bool> {
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    };
+
+    if !has_table("_intel_scan_info")? || !has_table("_intel_match")? {
+        return Ok(None);
+    }
+
+    let scan_info: Option<(String, String)> = conn
+        .query_row(
+            "SELECT library_hash, role_hash FROM _intel_scan_info ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((library_hash, role_hash)) = scan_info else {
+        return Ok(None);
+    };
+
+    let rows_scanned = count_rows(conn)?;
+    let (match_count, matched_rows): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COUNT(DISTINCT row_num) FROM _intel_match",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    let mut tactics = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT tactic_id, tactic_name, COUNT(*), COUNT(DISTINCT row_num)
+             FROM _intel_match
+             GROUP BY tactic_id, tactic_name
+             ORDER BY COUNT(*) DESC, COUNT(DISTINCT row_num) DESC, tactic_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(IntelCountSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                match_count: row.get(2)?,
+                row_count: row.get(3)?,
+            })
+        })?;
+        for item in rows {
+            tactics.push(item?);
+        }
+    }
+
+    let mut techniques = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT technique_id, technique_name, COUNT(*), COUNT(DISTINCT row_num)
+             FROM _intel_match
+             GROUP BY technique_id, technique_name
+             ORDER BY COUNT(*) DESC, COUNT(DISTINCT row_num) DESC, technique_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(IntelCountSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                match_count: row.get(2)?,
+                row_count: row.get(3)?,
+            })
+        })?;
+        for item in rows {
+            techniques.push(item?);
+        }
+    }
+
+    let mut chains = crate::intel::chains::load_published_chains(conn)?;
+    if chains.is_empty() && matched_rows > 0 {
+        // Recover chains if a prior scan left _intel_chain empty due to an empty _row_time table.
+        if let Ok(recomputed) = crate::intel::chains::compute_chains(conn, "_intel_match") {
+            if !recomputed.is_empty() {
+                let _ = crate::intel::chains::publish_chains(conn, &recomputed);
+                chains = recomputed;
+            }
+        }
+    }
+
+    let (rows_ignored, ignored_by_rule) =
+        crate::intel::ignore_rules::ignored_rows_summary(conn).unwrap_or_else(|_| (0, Vec::new()));
+
+    Ok(Some(IntelScanSummary {
+        rows_scanned,
+        match_count,
+        matched_rows,
+        library_hash,
+        role_hash,
+        custom_library_error: None,
+        tactics,
+        techniques,
+        chains,
+        rows_ignored,
+        ignored_by_rule,
+    }))
+}
+
 fn create_scan_staging_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS _intel_scan_build (
@@ -1273,5 +1378,95 @@ mod tests {
             .unwrap();
         assert_eq!(published_hash, "newer-complete");
         assert_eq!(published_matches, 0);
+    }
+
+    #[test]
+    fn empty_row_time_table_does_not_drop_attack_chains_and_cached_summary_restores_them() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let columns = vec![
+            ColumnMeta {
+                sql_name: "hostname".into(),
+                original_name: "Hostname".into(),
+                col_index: 0,
+                inferred_type: "text".into(),
+            },
+            ColumnMeta {
+                sql_name: "commandline".into(),
+                original_name: "CommandLine".into(),
+                col_index: 1,
+                inferred_type: "text".into(),
+            },
+        ];
+        db::create_schema(&conn, &columns).unwrap();
+        // Simulate a failed/interrupted timestamp normalization that left an empty _row_time table.
+        db::create_row_time_table(&conn).unwrap();
+        db::create_column_roles_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO _column_roles (role, sql_name, confidence, status, reasons_json)
+             VALUES ('host', 'hostname', 0.99, 'confirmed', '[]')",
+            [],
+        )
+        .unwrap();
+
+        for (row_num, host, cmd) in [
+            (1i64, "SRV-CHAIN", "alphaindicator"),
+            (2, "SRV-CHAIN", "betaindicator"),
+            (3, "SRV-CHAIN", "gammaindicator"),
+        ] {
+            conn.execute(
+                "INSERT INTO rows (row_num, hostname, commandline) VALUES (?1, ?2, ?3)",
+                rusqlite::params![row_num, host, cmd],
+            )
+            .unwrap();
+        }
+
+        let technique = |tid: &str, tactic_id: &str, keyword: &str| Technique {
+            technique_id: tid.into(),
+            name: format!("Tech {tid}"),
+            tactics: vec![Tactic {
+                id: tactic_id.into(),
+                name: format!("Tactic {tactic_id}"),
+            }],
+            aliases: vec![],
+            keywords: vec![Keyword {
+                id: format!("kw_{tid}"),
+                pattern: keyword.into(),
+                match_kind: MatchKind::Substring,
+                columns: vec![],
+                score: 70,
+            }],
+        };
+        let library = LoadedLibrary {
+            library_ids: vec!["test".into()],
+            behavior_rules: vec![],
+            techniques: vec![
+                technique("T0001", "TA0001", "alphaindicator"),
+                technique("T0002", "TA0002", "betaindicator"),
+                technique("T0003", "TA0003", "gammaindicator"),
+            ],
+            library_hash: "empty-row-time-chain".into(),
+            custom_library_error: None,
+        };
+
+        let summary =
+            scan_connection_with_library(&mut conn, &["commandline".to_string()], library, |_, _, _| {})
+                .unwrap();
+        assert_eq!(summary.chains.len(), 1, "empty _row_time must not suppress chains");
+
+        // Cached restore returns the exact persisted chain without re-scanning.
+        let restored = load_cached_scan_summary(&conn)
+            .unwrap()
+            .expect("cached scan summary must exist");
+        assert_eq!(restored.chains.len(), 1);
+        assert_eq!(restored.chains[0].host.as_deref(), Some("SRV-CHAIN"));
+        assert_eq!(restored.chains[0].tactic_count, 3);
+
+        // Even if _intel_chain was previously wiped to 0 rows, cached restore heals it from _intel_match.
+        conn.execute("DELETE FROM _intel_chain", []).unwrap();
+        let healed = load_cached_scan_summary(&conn)
+            .unwrap()
+            .expect("cached scan summary must heal wiped chains");
+        assert_eq!(healed.chains.len(), 1, "wiped _intel_chain must auto-recover from _intel_match");
+        assert_eq!(healed.chains[0].sample_rows, vec![1, 2, 3]);
     }
 }

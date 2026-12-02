@@ -263,6 +263,14 @@
   let crossIocActiveType = "all"; // "all", "ip", "domain", "url", "email", "user_agent"
   let crossSearchResultsData = null;
   let latestMasterTimelineEvents = [];
+  let latestMasterTimelineMeta = {
+    totalMatched: 0,
+    truncated: false,
+    maxEvents: 25000,
+    indicators: [],
+    fromEpochMs: null,
+    toEpochMs: null,
+  };
 
   // Unified Correlated Grid state
   let isUnifiedCorrelatedMode = false;
@@ -5025,6 +5033,38 @@
     }
   }
 
+  async function restoreOrRunIntelScan() {
+    if (intelScanInFlight) return intelScanSummaryResult;
+    const filesPayload =
+      loadedFiles && loadedFiles.length > 0
+        ? loadedFiles.map((f) => ({
+            path: f.path,
+            sheet: f.sheet || null,
+            cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
+          }))
+        : (() => {
+            const active = getActiveDataset();
+            return active && active.path
+              ? [{ path: active.path, sheet: active.sheet || null, cacheDbPath: active.cacheDbPath || null }]
+              : [];
+          })();
+
+    if (filesPayload.length > 0) {
+      try {
+        const cached = await invoke("load_cached_intel_matches", { files: filesPayload });
+        if (cached && cached.totalFilesScanned > 0) {
+          intelScanSummaryResult = cached;
+          renderScanSummary(cached);
+          return cached;
+        }
+      } catch (_) {
+        // Fall through to live scan when cached command is unavailable or DB has no scan yet.
+      }
+    }
+
+    return runIntelScan({ allFiles: loadedFiles && loadedFiles.length > 1 });
+  }
+
   async function runIntelScan(optionsOrCols = null) {
     let evidenceColumns = null;
     let scanAllFiles = loadedFiles && loadedFiles.length > 1;
@@ -6958,8 +6998,24 @@
     const toInput = document.getElementById("hunting-time-to");
     const fromVal = fromInput ? fromInput.value.trim() : "";
     const toVal = toInput ? toInput.value.trim() : "";
-    const fromEpoch = fromVal ? parseUserDateTimeToEpoch(fromVal) : null;
-    const toEpoch = toVal ? parseUserDateTimeToEpoch(toVal) : null;
+    const fromEpoch = fromVal ? parseUserDateTimeToEpoch(fromVal, false) : null;
+    const toEpoch = toVal ? parseUserDateTimeToEpoch(toVal, true) : null;
+
+    if (fromVal && fromEpoch === null) {
+      crossSearchStatus.textContent = `Invalid "From (UTC)" date/time "${fromVal}". Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS.`;
+      crossSearchStatus.classList.remove("hidden");
+      return;
+    }
+    if (toVal && toEpoch === null) {
+      crossSearchStatus.textContent = `Invalid "To (UTC)" date/time "${toVal}". Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS.`;
+      crossSearchStatus.classList.remove("hidden");
+      return;
+    }
+    if (fromEpoch !== null && toEpoch !== null && fromEpoch > toEpoch) {
+      crossSearchStatus.textContent = `Invalid time window: "From (UTC)" (${fromVal}) is after "To (UTC)" (${toVal}).`;
+      crossSearchStatus.classList.remove("hidden");
+      return;
+    }
 
     if (loadedFiles.length === 0) {
       crossSearchStatus.textContent = "No log files loaded to search. Use 'Open File' or 'Open Folder' to load logs first.";
@@ -7005,19 +7061,45 @@
       const matchedItems = latestBatchResults.filter((r) => r.totalMatches > 0);
       const matchedInds = matchedItems.map((m) => m.indicator);
 
-      // Fetch unified events across files (either for matched indicators, or all files when hunting by time window / full timeline)
+      // Fetch unified events across files with time-window filtering & IPC cap pushed into Rust/SQLite
       let timelineEvents = [];
+      let totalMatchedCount = 0;
+      let isTruncated = false;
+      let maxEventsCap = 25000;
       if (matchedInds.length > 0 || indicators.length === 0) {
         showProgress("Correlating chronological timeline across files...", 0.6);
-        timelineEvents = await invoke("get_unified_batch_events", {
-          files: filesPayload,
-          indicators: matchedInds,
-        });
+        let batchResp = null;
+        try {
+          batchResp = await invoke("get_unified_batch_events_windowed", {
+            files: filesPayload,
+            indicators: matchedInds,
+            fromEpochMs: fromEpoch,
+            toEpochMs: toEpoch,
+          });
+        } catch (_) {
+          const legacyEvents = await invoke("get_unified_batch_events", {
+            files: filesPayload,
+            indicators: matchedInds,
+            fromEpochMs: fromEpoch,
+            toEpochMs: toEpoch,
+          });
+          batchResp = {
+            events: Array.isArray(legacyEvents) ? legacyEvents : [],
+            totalMatched: Array.isArray(legacyEvents) ? legacyEvents.length : 0,
+            truncated: false,
+            maxEvents: 25000,
+          };
+        }
         hideProgress();
+
+        timelineEvents = Array.isArray(batchResp?.events) ? batchResp.events : [];
+        totalMatchedCount = Number(batchResp?.totalMatched ?? timelineEvents.length);
+        isTruncated = Boolean(batchResp?.truncated);
+        maxEventsCap = Number(batchResp?.maxEvents ?? 25000);
       }
 
-      // Filter timeline events by requested date/time window
-      if (fromEpoch !== null || toEpoch !== null) {
+      // Defensive client-side boundary filter (in case a legacy/mock backend returned unfiltered rows)
+      if (!isTruncated && (fromEpoch !== null || toEpoch !== null)) {
         timelineEvents = timelineEvents.filter((ev) => {
           let ep = ev.epochMs ?? ev.epoch_ms;
           if (!ep && (ev.utcText || ev.timestamp || ev.norm_time)) {
@@ -7030,20 +7112,32 @@
           }
           return false;
         });
+        totalMatchedCount = timelineEvents.length;
       }
 
       latestMasterTimelineEvents = timelineEvents;
+      latestMasterTimelineMeta = {
+        totalMatched: totalMatchedCount,
+        truncated: isTruncated,
+        maxEvents: maxEventsCap,
+        indicators: matchedInds,
+        fromEpochMs: fromEpoch,
+        toEpochMs: toEpoch,
+      };
       updateHuntingTimeSpanText();
 
       // Update dedicated hunting action bar
       const huntingBar = document.getElementById("hunting-actions-bar");
       const huntingTitle = document.getElementById("hunting-findings-title");
+      const countSummary = isTruncated
+        ? `showing first ${timelineEvents.length.toLocaleString()} of ${totalMatchedCount.toLocaleString()} events (Excel export includes all ${totalMatchedCount.toLocaleString()})`
+        : `${timelineEvents.length.toLocaleString()} events`;
       if (huntingBar && huntingTitle) {
         huntingBar.classList.remove("hidden");
         huntingTitle.textContent =
           indicators.length > 0
-            ? `🎯 Master Timeline: ${timelineEvents.length.toLocaleString()} events matching ${matchedInds.length} indicators${timeDesc}`
-            : `🎯 Master Timeline: ${timelineEvents.length.toLocaleString()} correlated events across ${loadedFiles.length} files${timeDesc}`;
+            ? `🎯 Master Timeline: ${countSummary} matching ${matchedInds.length} indicators${timeDesc}`
+            : `🎯 Master Timeline: ${countSummary} across ${loadedFiles.length} files${timeDesc}`;
       }
 
       if (crossBatchExportBtn) {
@@ -7073,7 +7167,9 @@
     const totalHitCount = results.reduce((acc, r) => acc + (r.totalMatches || 0), 0);
 
     if (totalQueried === 0) {
-      crossSearchStatus.textContent = `Master Timeline Ready: ${timelineEvents.length.toLocaleString()} correlated events across ${loadedFiles.length} open file(s).`;
+      crossSearchStatus.textContent = latestMasterTimelineMeta.truncated
+        ? `Master Timeline Ready: showing first ${timelineEvents.length.toLocaleString()} of ${latestMasterTimelineMeta.totalMatched.toLocaleString()} correlated events across ${loadedFiles.length} open file(s) (Excel export writes all matching rows).`
+        : `Master Timeline Ready: ${timelineEvents.length.toLocaleString()} correlated events across ${loadedFiles.length} open file(s).`;
       crossSearchStatus.classList.remove("hidden");
       if (timelineEvents.length === 0) {
         crossSearchResults.innerHTML = `<div class="correlation-empty-state">No events matched the selected time window across loaded files.</div>`;
@@ -7104,21 +7200,30 @@
       const viewAllUnifiedBtn = topBar.querySelector(".btn-batch-view-grid");
       if (viewAllUnifiedBtn) {
         viewAllUnifiedBtn.addEventListener("click", async () => {
+          if (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0) {
+            renderUnifiedCorrelatedGrid(
+              latestMasterTimelineEvents,
+              `Batch Multi-IOC Findings (${matchedInds.length} indicators)`
+            );
+            return;
+          }
           const filesPayload = loadedFiles.map((f) => ({
             path: f.path,
             sheet: f.sheet || null,
             cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
           }));
-          const matchedInds = matchedItems.map((m) => m.indicator);
+          const matchedIndsList = matchedItems.map((m) => m.indicator);
           showProgress("Loading unified cross-file events for batch hits...", 0.5);
           try {
             const evts = await invoke("get_unified_batch_events", {
               files: filesPayload,
-              indicators: matchedInds,
+              indicators: matchedIndsList,
+              fromEpochMs: latestMasterTimelineMeta.fromEpochMs,
+              toEpochMs: latestMasterTimelineMeta.toEpochMs,
             });
             hideProgress();
             if (evts && evts.length > 0) {
-              renderUnifiedCorrelatedGrid(evts, `Batch Multi-IOC Findings (${matchedInds.length} indicators)`);
+              renderUnifiedCorrelatedGrid(evts, `Batch Multi-IOC Findings (${matchedIndsList.length} indicators)`);
             } else {
               alert("No detailed timeline events found.");
             }
@@ -7243,6 +7348,44 @@
       return;
     }
     const today = new Date().toISOString().slice(0, 10);
+    if (latestMasterTimelineMeta && latestMasterTimelineMeta.truncated) {
+      const destPath = await invoke("plugin:dialog|save", {
+        options: {
+          filters: [{ name: "XLSX", extensions: ["xlsx"] }],
+          defaultPath: `hunted_forensic_timeline_${today}.xlsx`,
+        },
+      });
+      if (!destPath) return;
+      showProgress(
+        `Exporting all ${latestMasterTimelineMeta.totalMatched.toLocaleString()} matching timeline events directly from SQLite…`,
+        0.3
+      );
+      try {
+        const fileTargets = (loadedFiles || []).map((f) => ({
+          path: f.path,
+          sheet: f.sheet || null,
+          cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
+        }));
+        const summary = await invoke("export_unified_multisheet_xlsx", {
+          files: fileTargets,
+          events: null,
+          destPath,
+          indicators: latestMasterTimelineMeta.indicators || [],
+          fromEpochMs: latestMasterTimelineMeta.fromEpochMs,
+          toEpochMs: latestMasterTimelineMeta.toEpochMs,
+        });
+        hideProgress();
+        const sheetsList = (summary.sheetsWritten || []).join(", ");
+        alert(
+          `Unified multi-sheet export complete!\n\nSuccessfully exported ${summary.totalEvents} event(s) across ${summary.sheetsWritten.length} sheet(s):\n[${sheetsList}]\n\nPreserved full raw columns for each file.\nDestination:\n${destPath}`
+        );
+      } catch (err) {
+        hideProgress();
+        console.error("export_unified_multisheet_xlsx failed", err);
+        alert(`Unified multi-sheet Excel export failed: ${err}`);
+      }
+      return;
+    }
     await exportUnifiedCorrelatedData(
       "xlsx",
       latestMasterTimelineEvents,
@@ -7314,7 +7457,8 @@
         cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null
       }));
 
-      const timelineEventsToExport = (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0)
+      const useBackendStreamedTimeline = Boolean(latestMasterTimelineMeta && latestMasterTimelineMeta.truncated);
+      const timelineEventsToExport = !useBackendStreamedTimeline && (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0)
         ? latestMasterTimelineEvents.map(r => ({
             fileName: r.fileName || r.file_name || (r.path ? r.path.split(/[\\/]/).pop() : "File"),
             path: r.path || "",
@@ -7334,13 +7478,20 @@
           }))
         : null;
 
-      const res = await invoke("export_forensic_workbook", {
+      const exportPayload = {
         destPath: savePath,
         analystName: "DFIR Examiner",
         files: fileTargets.length > 0 ? fileTargets : null,
         batchResults: (latestBatchResults && latestBatchResults.length > 0) ? latestBatchResults : null,
         events: timelineEventsToExport,
-      });
+      };
+      if (useBackendStreamedTimeline) {
+        exportPayload.indicators = latestMasterTimelineMeta.indicators || [];
+        exportPayload.fromEpochMs = latestMasterTimelineMeta.fromEpochMs;
+        exportPayload.toEpochMs = latestMasterTimelineMeta.toEpochMs;
+      }
+
+      const res = await invoke("export_forensic_workbook", exportPayload);
       hideProgress();
       alert(`Full Case Master Workbook Export Complete!\n\nExcel: ${res.xlsxPath}\nCSV Timeline: ${res.csvTimelinePath}\nTotal Records: ${res.totalExported}`);
     } catch (err) {
@@ -8050,7 +8201,7 @@
       if (intelScanSummaryResult && intelScanSummary && intelScanSummary.children.length === 0) {
         renderScanSummary(intelScanSummaryResult);
       } else if (!intelScanSummaryResult && !intelScanInFlight && ((loadedFiles && loadedFiles.length > 0) || columns.length > 0)) {
-        runIntelScan({ allFiles: loadedFiles && loadedFiles.length > 1 }).catch((err) => {
+        restoreOrRunIntelScan().catch((err) => {
           console.error("Auto threat enrichment failed:", err);
         });
       }
@@ -9735,6 +9886,20 @@
     },
     setLatestMasterTimelineEventsForTest(evts) {
       latestMasterTimelineEvents = evts;
+      latestMasterTimelineMeta = {
+        totalMatched: Array.isArray(evts) ? evts.length : 0,
+        truncated: false,
+        maxEvents: 25000,
+        indicators: [],
+        fromEpochMs: null,
+        toEpochMs: null,
+      };
+    },
+    runCrossBatchSearchForTest() {
+      return runCrossBatchSearch();
+    },
+    restoreOrRunIntelScanForTest() {
+      return restoreOrRunIntelScan();
     },
     setLatestBatchResultsForTest(res) {
       latestBatchResults = res;

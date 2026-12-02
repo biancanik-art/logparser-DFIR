@@ -2136,4 +2136,124 @@ test("filterGridByIntel resolves file from correlatedEvents when attack chain fi
   assert.deepEqual([...matchingSpec.expression.values], [100]);
 });
 
+test("targeted hunt passes full UTC day bounds to backend and streams truncated exports in Rust", async () => {
+  const windowedCalls = [];
+  const exportCalls = [];
+
+  const app = bootApp({
+    commandHandlers: {
+      "plugin:dialog|save": async () => "C:\\exports\\hunted_2026_11_26.xlsx",
+      get_unified_batch_events_windowed: async (payload) => {
+        windowedCalls.push(payload);
+        return {
+          events: [
+            {
+              fileName: "Security.evtx",
+              path: "C:\\logs\\Security.evtx",
+              rowNum: 42,
+              epochMs: Date.parse("2026-11-26T14:22:00.000Z"),
+              utcText: "2026-11-26T14:22:00Z",
+              user: "admin",
+              host: "DC01",
+              action: "Logon",
+              details: "4624",
+              mitreTags: [],
+              rawFields: {},
+            },
+          ],
+          totalMatched: 85000,
+          truncated: true,
+          maxEvents: 25000,
+          scannedFiles: 1,
+        };
+      },
+      export_unified_multisheet_xlsx: async (payload) => {
+        exportCalls.push(payload);
+        return {
+          totalEvents: 85000,
+          sheetsWritten: ["Unified Timeline", "Security.evtx"],
+        };
+      },
+    },
+  });
+  await loadFixture(app);
+
+  const fromInput = app.document.getElementById("hunting-time-from");
+  const toInput = app.document.getElementById("hunting-time-to");
+  const batchInput = app.document.getElementById("cross-batch-input");
+  fromInput.value = "2026-11-26";
+  toInput.value = "2026-11-26";
+  batchInput.value = "";
+
+  await app.debug.runCrossBatchSearchForTest();
+
+  assert.equal(windowedCalls.length, 1, "must invoke get_unified_batch_events_windowed");
+  assert.equal(windowedCalls[0].fromEpochMs, Date.parse("2026-11-26T00:00:00.000Z"));
+  assert.equal(
+    windowedCalls[0].toEpochMs,
+    Date.parse("2026-11-26T23:59:59.999Z"),
+    "date-only To (UTC) must expand to end of day 23:59:59.999Z"
+  );
+
+  await app.debug.exportHuntedTimelineForTest();
+  assert.equal(exportCalls.length, 1, "truncated export must call export_unified_multisheet_xlsx");
+  assert.equal(exportCalls[0].events, null, "truncated export must let Rust stream all rows directly");
+  assert.equal(exportCalls[0].fromEpochMs, Date.parse("2026-11-26T00:00:00.000Z"));
+  assert.equal(exportCalls[0].toEpochMs, Date.parse("2026-11-26T23:59:59.999Z"));
+});
+
+test("restoreOrRunIntelScan restores persisted threat chains without forcing a destructive rescan", async () => {
+  let cachedCalls = 0;
+  let scanCalls = 0;
+
+  const app = bootApp({
+    commandHandlers: {
+      load_cached_intel_matches: async () => {
+        cachedCalls += 1;
+        return {
+          totalFilesScanned: 1,
+          totalRowsScanned: 500,
+          totalMatchCount: 12,
+          totalMatchedRows: 6,
+          rowsScanned: 500,
+          matchCount: 12,
+          matchedRows: 6,
+          fileBreakdowns: [],
+          tactics: [{ id: "TA0002", name: "Execution", matchCount: 4, rowCount: 2 }],
+          techniques: [{ id: "T1059", name: "Command and Scripting Interpreter", matchCount: 4, rowCount: 2 }],
+          chains: [
+            {
+              chainId: 1,
+              host: "WS-01",
+              user: "jdoe",
+              tacticCount: 3,
+              eventCount: 5,
+              rowCount: 3,
+              score: 90,
+              tacticNames: ["Execution", "Persistence", "Discovery"],
+              techniqueNames: ["PowerShell", "Registry Run Keys", "System Info"],
+              sampleRows: [10, 20, 30],
+              fileName: "Security.evtx",
+              path: "C:\\logs\\Security.evtx",
+            },
+          ],
+          correlatedEvents: [],
+        };
+      },
+      scan_all_files_intel_matches: async () => {
+        scanCalls += 1;
+        throw new Error("should not rescan when cached summary is available");
+      },
+    },
+  });
+  await loadFixture(app);
+
+  const restored = await app.debug.restoreOrRunIntelScanForTest();
+  assert.equal(cachedCalls, 1, "must try load_cached_intel_matches first");
+  assert.equal(scanCalls, 0, "must not rescan when cache is present");
+  assert.equal(restored.chains.length, 1);
+  assert.equal(restored.chains[0].host, "WS-01");
+});
+
+
 
