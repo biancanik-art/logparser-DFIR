@@ -12443,7 +12443,14 @@ If the command is benign or standard administrative activity, state that clearly
 
   function renderModelStatusFor(modelKey, status) {
     const isGpt = modelKey === "gpt-oss-20b";
-    const prefix = isGpt ? "local-ai-" : (modelKey === "granite-4.0-micro-3b" ? "local-ai-granite-" : "local-ai-ministral-");
+    let prefix = "local-ai-";
+    if (modelKey === "granite-4.0-micro-3b") {
+      prefix = "local-ai-granite-";
+    } else if (modelKey === "ministral-3-8b-instruct") {
+      prefix = "local-ai-ministral-";
+    } else if (modelKey === "gemma4-12b" || modelKey === "gemma-4-12b") {
+      prefix = "local-ai-gemma-";
+    }
     const stateEl = document.getElementById(isGpt ? "local-ai-model-state" : `${prefix}state`);
     const progressWrap = document.getElementById(isGpt ? "local-ai-progress-wrap" : `${prefix}progress-wrap`);
     const progressFill = document.getElementById(isGpt ? "local-ai-progress-fill" : `${prefix}progress-fill`);
@@ -12532,6 +12539,11 @@ If the command is benign or standard administrative activity, state that clearly
       } catch (_) {}
 
       try {
+        const gemmaStatus = await invoke("local_ai_model_status", { modelId: "gemma4-12b" });
+        renderModelStatusFor("gemma4-12b", gemmaStatus || { status: "notInstalled" });
+      } catch (_) {}
+
+      try {
         const sel = await invoke("local_ai_get_selected_model");
         const modelSelect = document.getElementById("ai-local-model-select");
         if (modelSelect && sel) {
@@ -12565,6 +12577,11 @@ If the command is benign or standard administrative activity, state that clearly
     const ministralDownloadBtn = document.getElementById("local-ai-ministral-download-btn");
     const ministralCancelBtn = document.getElementById("local-ai-ministral-cancel-btn");
     const ministralRemoveBtn = document.getElementById("local-ai-ministral-remove-btn");
+
+    // Gemma model controls
+    const gemmaDownloadBtn = document.getElementById("local-ai-gemma-download-btn");
+    const gemmaCancelBtn = document.getElementById("local-ai-gemma-cancel-btn");
+    const gemmaRemoveBtn = document.getElementById("local-ai-gemma-remove-btn");
 
     // Model selection dropdown
     const modelSelect = document.getElementById("ai-local-model-select");
@@ -12730,6 +12747,50 @@ If the command is benign or standard administrative activity, state that clearly
           await checkLocalAiRuntimeStatus();
         } finally {
           ministralRemoveBtn.disabled = false;
+        }
+      });
+    }
+
+    if (gemmaDownloadBtn) {
+      gemmaDownloadBtn.addEventListener("click", async () => {
+        const accepted = await requestConfirmation(
+          "Download offline Google Gemma 4 12B Instruct?\n\n" +
+          "This downloads approximately 7.0 GB (QAT Q4_0 GGUF) from the official google repository. " +
+          "Allow at least 15 GB of free disk space and 16 GB of system memory. " +
+          "The download is resumable and is activated only after SHA-256 verification."
+        );
+        if (!accepted) return;
+        renderModelStatusFor("gemma4-12b", { status: "downloading", downloadedBytes: 0, totalBytes: 6975879296 });
+        try {
+          const status = await invoke("local_ai_download_model", { modelId: "gemma4-12b" });
+          renderModelStatusFor("gemma4-12b", status || { status: "installed" });
+          await checkLocalAiRuntimeStatus();
+        } catch (err) {
+          await refreshLocalAiModelStatus();
+        }
+      });
+    }
+
+    if (gemmaCancelBtn) {
+      gemmaCancelBtn.addEventListener("click", async () => {
+        gemmaCancelBtn.disabled = true;
+        try { await invoke("local_ai_cancel_download"); } finally {
+          gemmaCancelBtn.disabled = false;
+          await refreshLocalAiModelStatus();
+        }
+      });
+    }
+
+    if (gemmaRemoveBtn) {
+      gemmaRemoveBtn.addEventListener("click", async () => {
+        if (!(await requestConfirmation("Remove downloaded Google Gemma 4 12B Instruct model?"))) return;
+        gemmaRemoveBtn.disabled = true;
+        try {
+          await invoke("local_ai_remove_model", { modelId: "gemma4-12b" });
+          await refreshLocalAiModelStatus();
+          await checkLocalAiRuntimeStatus();
+        } finally {
+          gemmaRemoveBtn.disabled = false;
         }
       });
     }

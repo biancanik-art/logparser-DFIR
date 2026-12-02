@@ -535,6 +535,7 @@
                     <option value="gpt-oss-20b" selected>gpt-oss-20b (MXFP4, 12.1 GB)</option>
                     <option value="granite-4.0-micro-3b">Granite 4.0 Micro 3B (Q4_K_M, 2.1 GB)</option>
                     <option value="ministral-3-8b-instruct">Ministral 3 8B Instruct (Q4_K_M, 5.2 GB)</option>
+                    <option value="gemma4-12b">Gemma 4 12B Instruct (QAT Q4_0, 7.0 GB)</option>
                   </select>
                   <code id="ai-local-model-name" class="hidden">gpt-oss-20b</code>
                 </span>
@@ -1120,6 +1121,34 @@
             <button id="local-ai-ministral-remove-btn" class="btn btn-small hidden" type="button">Remove Model</button>
           </div>
           <p class="local-ai-integrity-note">Official mistralai repository. Resumable download, verified SHA-256 before activation.</p>
+        </section>
+
+        <!-- Model 4: Gemma 4 12B Instruct -->
+        <section class="local-ai-settings-card" aria-labelledby="local-ai-gemma-title" style="margin-top: 12px;">
+          <div class="local-ai-settings-heading">
+            <div>
+              <h4 id="local-ai-gemma-title">Offline AI — Google Gemma 4 12B Instruct</h4>
+              <p>Frontier-class reasoning, multimodal-native open model with QAT Q4_0 quantization.</p>
+            </div>
+            <span id="local-ai-gemma-state" class="local-ai-state-badge not-installed">Checking…</span>
+          </div>
+          <div class="local-ai-requirements">
+            <span><strong>Download:</strong> 7.0 GB</span>
+            <span><strong>Recommended memory:</strong> 16 GB+</span>
+            <span><strong>Format:</strong> QAT Q4_0 GGUF</span>
+            <span><strong>License:</strong> Apache-2.0</span>
+          </div>
+          <p id="local-ai-gemma-detail" class="local-ai-model-detail">Checking installation…</p>
+          <div id="local-ai-gemma-progress-wrap" class="local-ai-progress-wrap hidden" aria-live="polite">
+            <div class="local-ai-progress-track"><div id="local-ai-gemma-progress-fill" class="local-ai-progress-fill"></div></div>
+            <span id="local-ai-gemma-progress-text">0%</span>
+          </div>
+          <div class="local-ai-settings-actions">
+            <button id="local-ai-gemma-download-btn" class="btn btn-small btn-primary" type="button">Download Gemma 4 12B</button>
+            <button id="local-ai-gemma-cancel-btn" class="btn btn-small hidden" type="button">Cancel Download</button>
+            <button id="local-ai-gemma-remove-btn" class="btn btn-small hidden" type="button">Remove Model</button>
+          </div>
+          <p class="local-ai-integrity-note">Official google repository. Resumable download, verified SHA-256 before activation.</p>
         </section>
 
         <!-- Diagnostics Button -->

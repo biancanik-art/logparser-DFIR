@@ -134,6 +134,31 @@ pub fn get_model_registry() -> Vec<ModelRegistryEntry> {
             enabled: true,
             disabled_reason: None,
         },
+        ModelRegistryEntry {
+            id: "gemma4-12b".to_string(),
+            display_name: "Gemma 4 12B Instruct (Local)".to_string(),
+            family: "Gemma".to_string(),
+            download_url: "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/29d097773436b69ff9feafd636ab4cf873786537/gemma-4-12b-it-qat-q4_0.gguf".to_string(),
+            commit_sha: "29d097773436b69ff9feafd636ab4cf873786537".to_string(),
+            filename: "gemma-4-12b-it-qat-q4_0.gguf".to_string(),
+            byte_size: 6_975_879_296,
+            published_size_display: "7.0 GB".to_string(),
+            sha256: "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b".to_string(),
+            quantization: "QAT Q4_0".to_string(),
+            license: "Apache-2.0".to_string(),
+            model_card_url: "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf".to_string(),
+            min_ram_gb: 12,
+            recommended_ram_gb: 16,
+            min_disk_gb: 15,
+            context_size: 32_768,
+            max_output_tokens: 2_048,
+            reasoning_format: "none".to_string(),
+            jinja: true,
+            directory_name: "gemma4-12b".to_string(),
+            alias: "gemma-4-12b".to_string(),
+            enabled: true,
+            disabled_reason: None,
+        },
     ]
 }
 
@@ -1776,7 +1801,7 @@ mod tests {
     #[test]
     fn test_model_registry_entries() {
         let registry = get_model_registry();
-        assert_eq!(registry.len(), 3);
+        assert_eq!(registry.len(), 4);
         for m in &registry {
             assert!(!m.id.is_empty());
             assert!(!m.display_name.is_empty());
@@ -1795,7 +1820,13 @@ mod tests {
         assert!(find_model("gpt-oss-20b").is_some());
         assert!(find_model("granite-4.0-micro-3b").is_some());
         assert!(find_model("ministral-3-8b-instruct").is_some());
+        assert!(find_model("gemma4-12b").is_some());
+        assert!(find_model("gemma-4-12b").is_some());
         assert!(find_model("unknown-model").is_none());
+
+        assert!(set_selected_model_id("gemma4-12b").is_ok());
+        assert_eq!(get_selected_model_id(), "gemma4-12b");
+        assert_eq!(get_selected_model_entry().id, "gemma4-12b");
 
         assert!(set_selected_model_id("granite-4.0-micro-3b").is_ok());
         assert_eq!(get_selected_model_id(), "granite-4.0-micro-3b");

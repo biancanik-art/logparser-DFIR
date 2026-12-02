@@ -1369,6 +1369,15 @@ test("39. Multi-model registry in Settings invokes download and remove with expl
 
   assert.equal(downloadCalls.length, 2);
   assert.equal(downloadCalls[1].modelId, "ministral-3-8b-instruct");
+
+  // Gemma download
+  const gemmaBtn = app.document.getElementById("local-ai-gemma-download-btn");
+  assert.ok(gemmaBtn, "Gemma download button must exist");
+  gemmaBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(downloadCalls.length, 3);
+  assert.equal(downloadCalls[2].modelId, "gemma4-12b");
 });
 
 test("40. Diagnostics button invokes local_ai_runtime_diagnostics with redacted logs", async () => {
@@ -1456,4 +1465,19 @@ test("42. Download progress events route accurately by id/modelId and do not fal
   assert.equal(graniteStateEl.textContent, "Downloading…");
   assert.match(graniteDetailEl.textContent, /Downloading .* of .*/);
   assert.notEqual(gptStateEl.textContent, "Downloading…", "gpt-oss card must not receive granite progress");
+
+  // Emit progress for gemma using 'id'
+  const gemmaStateEl = app.document.getElementById("local-ai-gemma-state");
+  const gemmaDetailEl = app.document.getElementById("local-ai-gemma-detail");
+  app.emitEvent("local-ai-download-progress", {
+    id: "gemma4-12b",
+    status: "downloading",
+    downloadedBytes: 3487939648,
+    totalBytes: 6975879296,
+    percent: 50.0,
+  });
+
+  assert.equal(gemmaStateEl.textContent, "Downloading…");
+  assert.match(gemmaDetailEl.textContent, /Downloading .* of .*/);
+  assert.notEqual(gptStateEl.textContent, "Downloading…", "gpt-oss card must not receive gemma progress");
 });

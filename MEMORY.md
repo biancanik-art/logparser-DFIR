@@ -82,8 +82,9 @@ logparser-DFIR/
   - **Local Model Registry (`llama-server`)**:
     1. *Mistral 3 8B Instruct* (`mistral-3-8b-instruct`) — High-precision multi-stage reasoning.
     2. *IBM Granite 4.0 Micro 3B* (`granite-4.0-micro-3b`) — Lightweight, ultra-fast 3B model (8k context).
-    3. *GPT-OSS 20B* (`gpt-oss-20b`) — Deep forensic analysis with 300s watchdog.
-    4. *Qwen 2.5 7B Coder* — Code and script reverse engineering.
+    3. *Google Gemma 4 12B Instruct* (`gemma4-12b`) — Frontier-class reasoning, multimodal-native QAT Q4_0 model (32k context).
+    4. *GPT-OSS 20B* (`gpt-oss-20b`) — Deep forensic analysis with 300s watchdog.
+    5. *Qwen 2.5 7B Coder* — Code and script reverse engineering.
   - **Cloud Google Gemini**: Configurable via session-only API keys (zero disk persistence, immediate session clearing).
 - **Bounded Ordered Chunking Pipeline**: Large row selections (e.g., 2,000+ rows) are automatically chunked into bounded batches with strict file, sheet, source row number, and timestamp provenance.
 - **Export AI Attack Timeline (.xlsx)**: Generates a dedicated forensic timeline workbook containing exclusively the evidence rows cited by the AI model.
