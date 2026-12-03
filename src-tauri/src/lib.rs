@@ -82,6 +82,8 @@ pub fn run() {
             commands::get_row_raw_details,
             commands::scan_all_files_intel_matches,
             commands::load_cached_intel_matches,
+            commands::get_intel_events_across_files,
+            commands::get_intel_chain_events,
             commands::batch_ensure_cached,
             commands::add_universal_iocs,
             commands::list_universal_iocs,

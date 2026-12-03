@@ -1208,6 +1208,33 @@
   async function filterGridByIntel(filterType, filterValue, displayName) {
     if (sheetLoadInFlight || tableTransitionInFlight()) return null;
 
+    // Always clear any leftover grid search, inline column filters, sort, and Date/Time filter
+    // before pivoting so stale criteria never hide threat enrichment results.
+    discardGuidedPlanForTableAction();
+    queryMode = "normal";
+    activeEvidenceQuery = null;
+    activeTimeFilter = null;
+    if (timeFilterFrom) timeFilterFrom.value = "";
+    if (timeFilterTo) timeFilterTo.value = "";
+    updateTimeFilterButtonVisuals();
+    spec.search = null;
+    if (searchBox) searchBox.value = "";
+    spec.filters = [];
+    if (filterList) filterList.innerHTML = "";
+    singleFileInlineFilters.clear();
+    unifiedInlineFilters.clear();
+    syncInlineFilterInputsWithState();
+    spec.sort = null;
+    if (sortColumn) sortColumn.value = "";
+    if (sortDirection) sortDirection.value = "asc";
+
+    const buildFilesPayload = () =>
+      (loadedFiles || []).map((f) => ({
+        path: f.path,
+        sheet: f.sheet || null,
+        cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
+      }));
+
     let chainObj = null;
     let chainRows = [];
     if (filterType === "chain") {
@@ -1220,45 +1247,100 @@
     }
 
     if (filterType === "technique" || filterType === "tactic" || filterType === "all") {
-      const allEvents = intelScanSummaryResult?.correlatedEvents || [];
-      let matchingEvents = allEvents;
-      if (filterType === "technique") {
-        const term = String(filterValue).toLowerCase();
-        matchingEvents = allEvents.filter((e) => {
-          const tags = (e.mitreTags || []).join(" ").toLowerCase();
-          return tags.includes(term);
-        });
-      } else if (filterType === "tactic") {
-        const term = String(filterValue).toLowerCase();
-        matchingEvents = allEvents.filter((e) => {
-          const tags = (e.mitreTags || []).join(" ").toLowerCase();
-          return tags.includes(term);
-        });
+      let matchingEvents = null;
+      let totalMatchedHint = null;
+      let truncatedHint = false;
+
+      // In multi-file cases, query SQLite directly across all files for this exact tactic/technique
+      // so noisy tactics (e.g. 40k C2 hits) cannot evict Persistence/Collection/etc. from a capped cache.
+      if (Array.isArray(loadedFiles) && loadedFiles.length > 1) {
+        try {
+          showProgress(`Loading ${displayName || filterValue} matches across ${loadedFiles.length} files...`, 0.4);
+          const batch = await invoke("get_intel_events_across_files", {
+            files: buildFilesPayload(),
+            filterType,
+            filterValue: String(filterValue || ""),
+          });
+          hideProgress();
+          if (batch && Array.isArray(batch.events)) {
+            matchingEvents = batch.events;
+            totalMatchedHint = Number(batch.totalMatched ?? batch.events.length);
+            truncatedHint = Boolean(batch.truncated);
+          }
+        } catch (_) {
+          hideProgress();
+        }
       }
 
-      const participatingFiles = [...new Set(matchingEvents.map((e) => e.path))];
+      if (matchingEvents === null) {
+        const allEvents = intelScanSummaryResult?.correlatedEvents || [];
+        matchingEvents = allEvents;
+        if (filterType === "technique" || filterType === "tactic") {
+          const term = String(filterValue).toLowerCase();
+          matchingEvents = allEvents.filter((e) => {
+            const tags = (e.mitreTags || []).join(" ").toLowerCase();
+            return tags.includes(term);
+          });
+        }
+      }
+
+      const participatingFiles = [...new Set(matchingEvents.map((e) => e.path).filter(Boolean))];
 
       // If matches span multiple files, render unified correlated grid so all hits are visible across files
       if (participatingFiles.length > 1) {
+        const countLabel = truncatedHint && totalMatchedHint
+          ? `showing first ${matchingEvents.length.toLocaleString()} of ${totalMatchedHint.toLocaleString()} events across ${participatingFiles.length} files`
+          : `${matchingEvents.length.toLocaleString()} events across ${participatingFiles.length} files`;
         return renderUnifiedCorrelatedGrid(
           matchingEvents,
-          displayName || `MITRE ${filterType}: ${filterValue} (${matchingEvents.length} events across ${participatingFiles.length} files)`
+          `${displayName || `MITRE ${filterType}: ${filterValue}`} (${countLabel})`
         );
       }
 
       // If matches belong to exactly one file that is not the current active file, switch to it first
       if (participatingFiles.length === 1 && participatingFiles[0] !== currentPath) {
-        const targetIdx = loadedFiles.findIndex((f) => f.path === participatingFiles[0]);
+        const normTarget = String(participatingFiles[0]).replace(/\\/g, "/").toLowerCase();
+        const targetIdx = loadedFiles.findIndex(
+          (f) => f.path === participatingFiles[0] || String(f.path).replace(/\\/g, "/").toLowerCase() === normTarget
+        );
         if (targetIdx !== -1) {
           await switchLoadedFile(targetIdx);
           while (activeDataRequest !== null || sheetLoadInFlight) {
             await new Promise((resolve) => setTimeout(resolve, 20));
           }
+        } else if (matchingEvents.length > 0) {
+          return renderUnifiedCorrelatedGrid(
+            matchingEvents,
+            displayName || `MITRE ${filterType}: ${filterValue} (${matchingEvents.length} events)`
+          );
         }
       }
     } else if (filterType === "chain") {
+      const sampleFileRows = Array.isArray(chainObj?.sampleFileRows) ? chainObj.sampleFileRows : [];
+      const distinctChainFiles = [...new Set(sampleFileRows.map((r) => r.path).filter(Boolean))];
+
+      // Cross-file attack chain: load exact chain rows across all participating files from SQLite
+      if (distinctChainFiles.length > 1) {
+        try {
+          showProgress(`Loading cross-file attack chain across ${distinctChainFiles.length} files...`, 0.4);
+          const chainEvents = await invoke("get_intel_chain_events", {
+            files: buildFilesPayload(),
+            sampleFileRows,
+          });
+          hideProgress();
+          if (Array.isArray(chainEvents) && chainEvents.length > 0) {
+            return renderUnifiedCorrelatedGrid(
+              chainEvents,
+              `${displayName || "Cross-File Attack Chain"} (${chainEvents.length} events across ${distinctChainFiles.length} files)`
+            );
+          }
+        } catch (_) {
+          hideProgress();
+        }
+      }
+
       const allEvents = intelScanSummaryResult?.correlatedEvents || [];
-      let targetPath = chainObj?.filePath || null;
+      let targetPath = chainObj?.filePath || (distinctChainFiles.length === 1 ? distinctChainFiles[0] : null);
       let targetFileName = chainObj?.fileName || null;
 
       // Fallback: If targetPath is not directly present, find it via correlatedEvents matching any of the sample rows
@@ -1307,13 +1389,18 @@
       await exitUnifiedCorrelatedGrid();
     }
 
+    // Re-ensure filter state stays completely clean after any file switch or exiting unified mode.
     discardGuidedPlanForTableAction();
     queryMode = "normal";
     activeEvidenceQuery = null;
+    activeTimeFilter = null;
+    if (timeFilterFrom) timeFilterFrom.value = "";
+    if (timeFilterTo) timeFilterTo.value = "";
+    updateTimeFilterButtonVisuals();
     spec.search = null;
-    searchBox.value = "";
+    if (searchBox) searchBox.value = "";
     spec.filters = [];
-    filterList.innerHTML = "";
+    if (filterList) filterList.innerHTML = "";
     singleFileInlineFilters.clear();
     syncInlineFilterInputsWithState();
     spec.sort = null;

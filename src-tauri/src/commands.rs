@@ -3562,6 +3562,7 @@ where
     let mut aggregated_tactics: HashMap<String, matcher::IntelCountSummary> = HashMap::new();
     let mut aggregated_techniques: HashMap<String, matcher::IntelCountSummary> = HashMap::new();
     let mut all_chains = Vec::new();
+    let mut cross_file_chain_events = Vec::new();
     let mut all_correlated_events = Vec::new();
 
     for (idx, target) in files.into_iter().enumerate() {
@@ -3723,6 +3724,16 @@ where
                     all_chains.push(chain);
                 }
 
+                if summary.matched_rows > 0 {
+                    if let Ok(cf_evts) = crate::intel::chains::collect_cross_file_events_from_db(
+                        &conn,
+                        &target.path,
+                        &file_name,
+                    ) {
+                        cross_file_chain_events.extend(cf_evts);
+                    }
+                }
+
                 // Extract matched rows for the unified grid (capped for IPC safety)
                 let mut matched_row_ids = Vec::new();
                 if let Ok(mut stmt) = conn.prepare(
@@ -3791,6 +3802,19 @@ where
         }
     });
 
+    let cross_chains = crate::intel::chains::compute_cross_file_chains(
+        &cross_file_chain_events,
+        all_chains.len(),
+    );
+    all_chains.extend(cross_chains);
+    all_chains.sort_by(|a, b| {
+        b.tactic_count
+            .cmp(&a.tactic_count)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.event_count.cmp(&a.event_count))
+            .then_with(|| a.first_row.cmp(&b.first_row))
+    });
+
     for (index, chain) in all_chains.iter_mut().enumerate() {
         chain.chain_id = (index as i64) + 1;
     }
@@ -3828,6 +3852,7 @@ pub fn load_cached_intel_matches_internal(
     let mut aggregated_tactics: HashMap<String, matcher::IntelCountSummary> = HashMap::new();
     let mut aggregated_techniques: HashMap<String, matcher::IntelCountSummary> = HashMap::new();
     let mut all_chains = Vec::new();
+    let mut cross_file_chain_events = Vec::new();
     let mut all_correlated_events = Vec::new();
 
     for target in files {
@@ -3837,22 +3862,29 @@ pub fn load_cached_intel_matches_internal(
             .unwrap_or_else(|| target.path.clone());
         let (_sheet_name, db_path) = match target.ensure_cached_db() {
             Ok(pair) => pair,
-            Err(_) => return Ok(None),
+            Err(_) => continue,
         };
         if !db_path.exists() {
             return Ok(None);
         }
         let conn = match db::open(&db_path) {
             Ok(c) => c,
-            Err(_) => return Ok(None),
+            Err(_) => continue,
         };
         let columns = match db::load_columns(&conn) {
             Ok(cols) => cols,
-            Err(_) => return Ok(None),
+            Err(_) => continue,
         };
         let summary = match matcher::load_cached_scan_summary(&conn) {
             Ok(Some(s)) => s,
-            _ => return Ok(None),
+            Ok(None) => {
+                let active_cols = guided_query::active_evidence_columns(&conn).unwrap_or_default();
+                if !active_cols.is_empty() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            Err(_) => return Ok(None),
         };
 
         total_files_scanned += 1;
@@ -3906,6 +3938,16 @@ pub fn load_cached_intel_matches_internal(
             all_chains.push(chain);
         }
 
+        if summary.matched_rows > 0 {
+            if let Ok(cf_evts) = crate::intel::chains::collect_cross_file_events_from_db(
+                &conn,
+                &target.path,
+                &file_name,
+            ) {
+                cross_file_chain_events.extend(cf_evts);
+            }
+        }
+
         let mut matched_row_ids = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT DISTINCT row_num FROM _intel_match ORDER BY row_num ASC LIMIT ?1",
@@ -3944,11 +3986,28 @@ pub fn load_cached_intel_matches_internal(
         }
     }
 
+    if total_files_scanned == 0 {
+        return Ok(None);
+    }
+
     let mut tactics: Vec<matcher::IntelCountSummary> = aggregated_tactics.into_values().collect();
     tactics.sort_by(|a, b| b.match_count.cmp(&a.match_count));
 
     let mut techniques: Vec<matcher::IntelCountSummary> = aggregated_techniques.into_values().collect();
     techniques.sort_by(|a, b| b.match_count.cmp(&a.match_count));
+
+    let cross_chains = crate::intel::chains::compute_cross_file_chains(
+        &cross_file_chain_events,
+        all_chains.len(),
+    );
+    all_chains.extend(cross_chains);
+    all_chains.sort_by(|a, b| {
+        b.tactic_count
+            .cmp(&a.tactic_count)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.event_count.cmp(&a.event_count))
+            .then_with(|| a.first_row.cmp(&b.first_row))
+    });
 
     for (index, chain) in all_chains.iter_mut().enumerate() {
         chain.chain_id = (index as i64) + 1;
@@ -3968,6 +4027,257 @@ pub fn load_cached_intel_matches_internal(
         chains: all_chains,
         correlated_events: all_correlated_events,
     }))
+}
+
+pub fn get_intel_events_across_files_internal(
+    files: &[FileTarget],
+    filter_type: &str,
+    filter_value: &str,
+    max_events: Option<usize>,
+) -> Result<analyst::WindowedTimelineBatch, String> {
+    let cap = max_events.or(Some(analyst::MAX_IPC_TIMELINE_EVENTS));
+    let trimmed = filter_value.trim();
+    let mut all_events: Vec<analyst::CorrelatedTimelineEvent> = Vec::new();
+    let mut total_matched: usize = 0;
+    let mut scanned_files: usize = 0;
+
+    for target in files {
+        let file_name = Path::new(&target.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.path.clone());
+        let (_sheet_name, db_path) = match target.ensure_cached_db() {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        if !db_path.exists() {
+            continue;
+        }
+        let conn = match db::open(&db_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let has_intel: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_intel_match')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_intel == 0 {
+            continue;
+        }
+
+        let file_total: i64 = match filter_type {
+            "tactic" => conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT row_num) FROM _intel_match
+                     WHERE lower(tactic_name) = lower(?1) OR lower(tactic_id) = lower(?1)",
+                    [trimmed],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0),
+            "technique" => conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT row_num) FROM _intel_match
+                     WHERE lower(technique_id) = lower(?1) OR lower(technique_name) = lower(?1)",
+                    [trimmed],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0),
+            _ => conn
+                .query_row("SELECT COUNT(DISTINCT row_num) FROM _intel_match", [], |r| r.get(0))
+                .unwrap_or(0),
+        };
+
+        if file_total <= 0 {
+            continue;
+        }
+
+        scanned_files += 1;
+        total_matched += file_total as usize;
+
+        let columns = match db::load_columns(&conn) {
+            Ok(cols) => cols,
+            Err(_) => continue,
+        };
+
+        let limit_val = cap.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64;
+        let mut row_ids = Vec::new();
+        match filter_type {
+            "tactic" => {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT row_num FROM _intel_match
+                     WHERE lower(tactic_name) = lower(?1) OR lower(tactic_id) = lower(?1)
+                     ORDER BY row_num ASC LIMIT ?2",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params![trimmed, limit_val], |r| r.get::<_, i64>(0))
+                    {
+                        row_ids.extend(rows.flatten());
+                    }
+                }
+            }
+            "technique" => {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT row_num FROM _intel_match
+                     WHERE lower(technique_id) = lower(?1) OR lower(technique_name) = lower(?1)
+                     ORDER BY row_num ASC LIMIT ?2",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params![trimmed, limit_val], |r| r.get::<_, i64>(0))
+                    {
+                        row_ids.extend(rows.flatten());
+                    }
+                }
+            }
+            _ => {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT row_num FROM _intel_match ORDER BY row_num ASC LIMIT ?1",
+                ) {
+                    if let Ok(rows) = stmt.query_map([limit_val], |r| r.get::<_, i64>(0)) {
+                        row_ids.extend(rows.flatten());
+                    }
+                }
+            }
+        }
+
+        let (events, _) = analyst::extract_correlated_events_for_rows_windowed(
+            &conn,
+            &columns,
+            &row_ids,
+            &file_name,
+            &target.path,
+            None,
+            None,
+            cap,
+        );
+        all_events.extend(events);
+        all_events.sort_by(|a, b| {
+            match (a.epoch_ms, b.epoch_ms) {
+                (Some(ea), Some(eb)) => ea.cmp(&eb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.file_name.cmp(&b.file_name).then(a.row_num.cmp(&b.row_num)),
+            }
+        });
+        if let Some(limit) = cap {
+            if all_events.len() > limit {
+                all_events.truncate(limit);
+            }
+        }
+    }
+
+    let effective_cap = cap.unwrap_or(total_matched);
+    let truncated = cap.map_or(false, |limit| total_matched > limit || all_events.len() < total_matched);
+
+    Ok(analyst::WindowedTimelineBatch {
+        events: all_events,
+        total_matched,
+        truncated,
+        max_events: effective_cap,
+        scanned_files,
+    })
+}
+
+#[tauri::command]
+pub async fn get_intel_events_across_files(
+    files: Vec<FileTarget>,
+    filter_type: String,
+    filter_value: String,
+    max_events: Option<usize>,
+) -> Result<analyst::WindowedTimelineBatch, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_intel_events_across_files_internal(&files, &filter_type, &filter_value, max_events)
+    })
+    .await
+    .map_err(|e| format!("get_intel_events_across_files join error: {e}"))?
+}
+
+pub fn get_intel_chain_events_internal(
+    files: &[FileTarget],
+    sample_file_rows: &[crate::intel::chains::ChainFileRow],
+) -> Result<Vec<analyst::CorrelatedTimelineEvent>, String> {
+    let mut grouped: HashMap<String, Vec<i64>> = HashMap::new();
+    for item in sample_file_rows {
+        grouped.entry(item.path.clone()).or_default().push(item.row_num);
+    }
+    if grouped.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let target_map: HashMap<String, &FileTarget> = files
+        .iter()
+        .map(|f| (f.path.clone(), f))
+        .collect();
+
+    let mut all_events = Vec::new();
+    for (path, mut row_ids) in grouped {
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        let fallback_target = FileTarget {
+            path: path.clone(),
+            sheet: None,
+            cache_db_path: None,
+        };
+        let target = target_map.get(&path).copied().unwrap_or(&fallback_target);
+        let file_name = Path::new(&target.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.path.clone());
+        let (_sheet_name, db_path) = match target.ensure_cached_db() {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        if !db_path.exists() {
+            continue;
+        }
+        let conn = match db::open(&db_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let columns = match db::load_columns(&conn) {
+            Ok(cols) => cols,
+            Err(_) => continue,
+        };
+        let (events, _) = analyst::extract_correlated_events_for_rows_windowed(
+            &conn,
+            &columns,
+            &row_ids,
+            &file_name,
+            &target.path,
+            None,
+            None,
+            Some(analyst::MAX_IPC_TIMELINE_EVENTS),
+        );
+        all_events.extend(events);
+    }
+
+    all_events.sort_by(|a, b| {
+        match (a.epoch_ms, b.epoch_ms) {
+            (Some(ea), Some(eb)) => ea.cmp(&eb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.file_name.cmp(&b.file_name).then(a.row_num.cmp(&b.row_num)),
+        }
+    });
+    if all_events.len() > analyst::MAX_IPC_TIMELINE_EVENTS {
+        all_events.truncate(analyst::MAX_IPC_TIMELINE_EVENTS);
+    }
+
+    Ok(all_events)
+}
+
+#[tauri::command]
+pub async fn get_intel_chain_events(
+    files: Vec<FileTarget>,
+    sample_file_rows: Vec<crate::intel::chains::ChainFileRow>,
+) -> Result<Vec<analyst::CorrelatedTimelineEvent>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_intel_chain_events_internal(&files, &sample_file_rows)
+    })
+    .await
+    .map_err(|e| format!("get_intel_chain_events join error: {e}"))?
 }
 
 #[tauri::command]
@@ -5260,5 +5570,140 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&temp_dir);
         });
+    }
+
+    #[test]
+    fn multi_file_tactic_pivot_and_cross_file_chains_are_not_starved_by_noisy_tactics() {
+        let temp_dir = std::env::temp_dir().join(format!("lp_chain_pivot_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let db1_path = temp_dir.join("recmd.sqlite");
+        let db2_path = temp_dir.join("evtx.sqlite");
+        let db3_path = temp_dir.join("exfil.sqlite");
+        let _ = std::fs::remove_file(&db1_path);
+        let _ = std::fs::remove_file(&db2_path);
+        let _ = std::fs::remove_file(&db3_path);
+
+        let cols = vec![
+            db::ColumnMeta {
+                sql_name: "ts".to_string(),
+                original_name: "Timestamp".to_string(),
+                col_index: 0,
+                inferred_type: "text".to_string(),
+            },
+            db::ColumnMeta {
+                sql_name: "msg".to_string(),
+                original_name: "Message".to_string(),
+                col_index: 1,
+                inferred_type: "text".to_string(),
+            },
+        ];
+
+        // File 1: 40 noisy Command and Control rows + 4 Persistence rows (2016 Registry LastWrite)
+        {
+            let conn = Connection::open(&db1_path).unwrap();
+            db::create_schema(&conn, &cols).unwrap();
+            db::create_intel_schema(&conn).unwrap();
+            db::create_row_time_table(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO _intel_scan_info (library_hash, role_hash, completed_at) VALUES ('h1', 'r1', '2026-12-03T00:00:00Z')",
+                [],
+            ).unwrap();
+            for i in 1_i64..=40 {
+                conn.execute("INSERT INTO rows (row_num, ts, msg) VALUES (?1, '2026-11-26T10:00:00Z', 'c2 beacon')", [i]).unwrap();
+                conn.execute("INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (?1, 1795687200000, '2026-11-26T10:00:00Z', '2026-11-26T10:00:00Z', 'parsed')", [i]).unwrap();
+                conn.execute(
+                    "INSERT INTO _intel_match (row_num, tactic_id, tactic_name, technique_id, technique_name, pattern_id, keyword, column_name, score)
+                     VALUES (?1, 'TA0011', 'Command and Control', 'T1071.001', 'Web Protocols', 'p1', 'http', 'msg', 50)",
+                    [i],
+                ).unwrap();
+            }
+            for i in 41_i64..=44 {
+                conn.execute("INSERT INTO rows (row_num, ts, msg) VALUES (?1, '2016-09-12T11:33:33Z', 'reg persistence')", [i]).unwrap();
+                conn.execute("INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (?1, 1473680013000, '2016-09-12T11:33:33Z', '2016-09-12T11:33:33Z', 'parsed')", [i]).unwrap();
+                conn.execute(
+                    "INSERT INTO _intel_match (row_num, tactic_id, tactic_name, technique_id, technique_name, pattern_id, keyword, column_name, score)
+                     VALUES (?1, 'TA0003', 'Persistence', 'T1098.005', 'Device Registration', 'p2', 'reg', 'msg', 75)",
+                    [i],
+                ).unwrap();
+            }
+        }
+
+        // File 2: 20 Persistence rows on 2026-11-26
+        {
+            let conn = Connection::open(&db2_path).unwrap();
+            db::create_schema(&conn, &cols).unwrap();
+            db::create_intel_schema(&conn).unwrap();
+            db::create_row_time_table(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO _intel_scan_info (library_hash, role_hash, completed_at) VALUES ('h1', 'r1', '2026-12-03T00:00:00Z')",
+                [],
+            ).unwrap();
+            for i in 1_i64..=20 {
+                conn.execute("INSERT INTO rows (row_num, ts, msg) VALUES (?1, '2026-11-26T10:30:00Z', 'device reg')", [i]).unwrap();
+                conn.execute("INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (?1, 1795689000000, '2026-11-26T10:30:00Z', '2026-11-26T10:30:00Z', 'parsed')", [i]).unwrap();
+                conn.execute(
+                    "INSERT INTO _intel_match (row_num, tactic_id, tactic_name, technique_id, technique_name, pattern_id, keyword, column_name, score)
+                     VALUES (?1, 'TA0003', 'Persistence', 'T1098.005', 'Device Registration', 'p2', 'device', 'msg', 80)",
+                    [i],
+                ).unwrap();
+            }
+        }
+
+        // File 3: Collection + Exfiltration rows on 2026-11-26 (completes 4-tactic cross-file chain)
+        {
+            let conn = Connection::open(&db3_path).unwrap();
+            db::create_schema(&conn, &cols).unwrap();
+            db::create_intel_schema(&conn).unwrap();
+            db::create_row_time_table(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO _intel_scan_info (library_hash, role_hash, completed_at) VALUES ('h1', 'r1', '2026-12-03T00:00:00Z')",
+                [],
+            ).unwrap();
+            conn.execute("INSERT INTO rows (row_num, ts, msg) VALUES (1, '2026-11-26T11:00:00Z', 'email collect')", []).unwrap();
+            conn.execute("INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (1, 1795690800000, '2026-11-26T11:00:00Z', '2026-11-26T11:00:00Z', 'parsed')", []).unwrap();
+            conn.execute(
+                "INSERT INTO _intel_match (row_num, tactic_id, tactic_name, technique_id, technique_name, pattern_id, keyword, column_name, score)
+                 VALUES (1, 'TA0009', 'Collection', 'T1114.001', 'Local Email Collection', 'p3', 'pst', 'msg', 85)",
+                [],
+            ).unwrap();
+            conn.execute("INSERT INTO rows (row_num, ts, msg) VALUES (2, '2026-11-26T11:15:00Z', 'archive upload')", []).unwrap();
+            conn.execute("INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (2, 1795691700000, '2026-11-26T11:15:00Z', '2026-11-26T11:15:00Z', 'parsed')", []).unwrap();
+            conn.execute(
+                "INSERT INTO _intel_match (row_num, tactic_id, tactic_name, technique_id, technique_name, pattern_id, keyword, column_name, score)
+                 VALUES (2, 'TA0010', 'Exfiltration', 'T1041', 'Exfiltration Over C2', 'p4', 'upload', 'msg', 90)",
+                [],
+            ).unwrap();
+        }
+
+        let files = vec![
+            FileTarget { path: "recmd.csv".to_string(), sheet: None, cache_db_path: Some(db1_path.to_string_lossy().to_string()) },
+            FileTarget { path: "evtx.csv".to_string(), sheet: None, cache_db_path: Some(db2_path.to_string_lossy().to_string()) },
+            FileTarget { path: "exfil.csv".to_string(), sheet: None, cache_db_path: Some(db3_path.to_string_lossy().to_string()) },
+        ];
+
+        // 1. Direct tactic pivot for Persistence returns ALL 24 rows across BOTH recmd.csv and evtx.csv
+        let persistence_batch = get_intel_events_across_files_internal(&files, "tactic", "Persistence", None)
+            .expect("tactic pivot should succeed");
+        assert_eq!(persistence_batch.total_matched, 24, "must return all 4 + 20 Persistence rows across files");
+        assert_eq!(persistence_batch.events.len(), 24);
+        assert_eq!(persistence_batch.scanned_files, 2);
+
+        // 2. Cached multi-file restore detects cross-file attack chain across the 3 artifacts
+        let cached = load_cached_intel_matches_internal(files.clone())
+            .expect("cached restore succeeds")
+            .expect("cached summary present");
+        assert!(!cached.chains.is_empty(), "cross-file attack chain must be detected across 3+ tactics");
+        let chain = &cached.chains[0];
+        assert!(chain.tactic_count >= 3, "chain must span >= 3 tactics");
+        assert!(!chain.sample_file_rows.is_empty(), "cross-file chain must carry sample_file_rows");
+
+        // 3. Loading chain events across files returns rows from multiple participating files
+        let chain_events = get_intel_chain_events_internal(&files, &chain.sample_file_rows)
+            .expect("get_intel_chain_events should succeed");
+        let distinct_chain_files: std::collections::HashSet<String> =
+            chain_events.iter().map(|e| e.file_name.clone()).collect();
+        assert!(distinct_chain_files.len() >= 2, "chain events must span >= 2 files");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

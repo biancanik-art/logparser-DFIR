@@ -2255,5 +2255,117 @@ test("restoreOrRunIntelScan restores persisted threat chains without forcing a d
   assert.equal(restored.chains[0].host, "WS-01");
 });
 
+test("filterGridByIntel queries SQLite across all files for tactics and clears stale search/time filters", async () => {
+  const acrossCalls = [];
+  const app = bootApp({
+    commandHandlers: {
+      get_intel_events_across_files: async (payload) => {
+        acrossCalls.push(payload);
+        return {
+          events: [
+            {
+              fileName: "RECmd_Output.csv",
+              path: "C:\\logs\\RECmd_Output.csv",
+              rowNum: 25207,
+              epochMs: Date.parse("2016-09-12T11:33:33Z"),
+              utcText: "2016-09-12T11:33:33Z",
+              mitreTags: ["T1098.005 Device Registration [Persistence]"],
+              rawFields: {},
+            },
+            {
+              fileName: "Entra_Audit.csv",
+              path: "C:\\logs\\Entra_Audit.csv",
+              rowNum: 88,
+              epochMs: Date.parse("2026-11-26T10:15:00Z"),
+              utcText: "2026-11-26T10:15:00Z",
+              mitreTags: ["T1098.005 Device Registration [Persistence]"],
+              rawFields: {},
+            },
+          ],
+          totalMatched: 1784,
+          truncated: false,
+          maxEvents: 25000,
+          scannedFiles: 2,
+        };
+      },
+    },
+  });
+  await loadFixture(app);
+
+  // Simulate multi-file session where correlatedEvents was evicted by 39k C2 hits
+  const loaded = app.debug.getLoadedFilesForTest();
+  loaded.push({ path: "C:\\logs\\RECmd_Output.csv", sheet: "Sheet1", name: "RECmd_Output.csv", rowCount: 30337 });
+  loaded.push({ path: "C:\\logs\\Entra_Audit.csv", sheet: "Sheet1", name: "Entra_Audit.csv", rowCount: 5000 });
+  app.debug.setIntelScanSummaryResultForTest({ correlatedEvents: [] });
+
+  // Leave a stale search term in searchBox before pivoting
+  const searchBox = app.document.getElementById("search-box");
+  if (searchBox) searchBox.value = "stale-previous-filter";
+
+  await app.debug.filterGridByIntelForTest("tactic", "Persistence", "Persistence");
+  await settleFrontend();
+
+  assert.equal(acrossCalls.length, 1, "must query get_intel_events_across_files directly");
+  assert.equal(acrossCalls[0].filterType, "tactic");
+  assert.equal(acrossCalls[0].filterValue, "Persistence");
+  if (searchBox) {
+    assert.equal(searchBox.value, "", "stale search box filter must be cleared on pivot");
+  }
+  const unifiedCtx = app.debug.getSavedUnifiedContextForTest();
+  assert.ok(unifiedCtx && unifiedCtx.events.length === 2, "must open multi-file Persistence rows in Unified Grid");
+});
+
+test("filterGridByIntel loads cross-file attack chains via get_intel_chain_events into Unified Grid", async () => {
+  const chainCalls = [];
+  const app = bootApp({
+    commandHandlers: {
+      get_intel_chain_events: async (payload) => {
+        chainCalls.push(payload);
+        return [
+          {
+            fileName: "RECmd_Output.csv",
+            path: "C:\\logs\\RECmd_Output.csv",
+            rowNum: 10,
+            epochMs: Date.parse("2026-11-26T10:00:00Z"),
+            utcText: "2026-11-26T10:00:00Z",
+            mitreTags: ["T1071.001 [Command and Control]"],
+            rawFields: {},
+          },
+          {
+            fileName: "Entra_Audit.csv",
+            path: "C:\\logs\\Entra_Audit.csv",
+            rowNum: 42,
+            epochMs: Date.parse("2026-11-26T10:30:00Z"),
+            utcText: "2026-11-26T10:30:00Z",
+            mitreTags: ["T1098.005 [Persistence]"],
+            rawFields: {},
+          },
+        ];
+      },
+    },
+  });
+  await loadFixture(app);
+
+  const crossFileChain = {
+    chainId: 1,
+    tacticCount: 4,
+    rowCount: 2,
+    sampleRows: [10, 42],
+    sampleFileRows: [
+      { path: "C:\\logs\\RECmd_Output.csv", fileName: "RECmd_Output.csv", rowNum: 10 },
+      { path: "C:\\logs\\Entra_Audit.csv", fileName: "Entra_Audit.csv", rowNum: 42 },
+    ],
+  };
+
+  await app.debug.filterGridByIntelForTest("chain", crossFileChain, "Attack Chain #1");
+  await settleFrontend();
+
+  assert.equal(chainCalls.length, 1, "must invoke get_intel_chain_events for cross-file chain");
+  assert.equal(chainCalls[0].sampleFileRows.length, 2);
+  const unifiedCtx = app.debug.getSavedUnifiedContextForTest();
+  assert.ok(unifiedCtx && unifiedCtx.events.length === 2, "cross-file chain events must open in Unified Grid");
+});
+
+
 
 
