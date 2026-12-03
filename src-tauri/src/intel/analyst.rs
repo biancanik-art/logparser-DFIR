@@ -1948,8 +1948,12 @@ fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
         || lower.contains("created")
         || lower.contains("modified")
         || lower.contains("accessed")
-        || lower.contains("changed")
+        || lower.contains("change")
         || lower.contains("lastwrite")
+        || lower.contains("lastrun")
+        || lower.contains("firstrun")
+        || lower.contains("installedon")
+        || lower.contains("deletedon")
         || lower.contains("last_seen")
         || lower.contains("first_seen")
 }
@@ -4742,9 +4746,15 @@ mod tests {
                 inferred_type: "timestamp".to_string(),
             },
             ColumnMeta {
+                sql_name: "lastrecordchange0x10".to_string(),
+                original_name: "LastRecordChange0x10".to_string(),
+                col_index: 3,
+                inferred_type: "text".to_string(),
+            },
+            ColumnMeta {
                 sql_name: "filename".to_string(),
                 original_name: "FileName".to_string(),
-                col_index: 3,
+                col_index: 4,
                 inferred_type: "text".to_string(),
             },
         ];
@@ -4757,28 +4767,35 @@ mod tests {
 
         // Row 1: Created in 2020, Modified on 2026-11-26 -> MUST match 2026-11-26!
         conn.execute(
-            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, filename)
-             VALUES (1, '2020-01-01 00:00:00', '2026-11-26 14:22:00', '2026-11-27 01:00:00', 'payload.exe')",
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, lastrecordchange0x10, filename)
+             VALUES (1, '2020-01-01 00:00:00', '2026-11-26 14:22:00', '2026-11-27 01:00:00', '2020-01-01 00:00:00', 'payload.exe')",
             [],
         )
         .unwrap();
         // Row 2: Created in 2020, Accessed on 2026-11-26 -> MUST match 2026-11-26!
         conn.execute(
-            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, filename)
-             VALUES (2, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2026-11-26 23:10:00', 'notes.txt')",
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, lastrecordchange0x10, filename)
+             VALUES (2, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2026-11-26 23:10:00', '2020-01-01 00:00:00', 'notes.txt')",
             [],
         )
         .unwrap();
         // Row 3: All timestamps outside 2026-11-26 -> MUST NOT match
         conn.execute(
-            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, filename)
-             VALUES (3, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2026-11-27 00:00:05', 'benign.dll')",
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, lastrecordchange0x10, filename)
+             VALUES (3, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2026-11-27 00:00:05', '2020-01-01 00:00:00', 'benign.dll')",
+            [],
+        )
+        .unwrap();
+        // Row 4: Created in 2020, LastRecordChange0x10 on 2026-11-26 -> MUST match 2026-11-26!
+        conn.execute(
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, lastrecordchange0x10, filename)
+             VALUES (4, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2020-01-03 00:00:00', '2026-11-26 23:55:00', 'mft_change.bin')",
             [],
         )
         .unwrap();
 
         // Simulate _row_time having been normalized only on Created0x10 (all in 2020)
-        for rn in 1_i64..=3 {
+        for rn in 1_i64..=4 {
             conn.execute(
                 "INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status)
                  VALUES (?1, ?2, '2020-01-01T00:00:00Z', '2020-01-01 00:00:00', 'parsed')",
@@ -4796,8 +4813,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(total, Some(2));
-        assert_eq!(ids, vec![1, 2], "must find both Modified and Accessed hits on 2026-11-26");
+        assert_eq!(total, Some(3));
+        assert_eq!(ids, vec![1, 2, 4], "must find Modified, Accessed, and LastRecordChange hits on 2026-11-26");
 
         let (events, extracted_total) = extract_correlated_events_for_rows_windowed(
             &conn,
@@ -4809,10 +4826,11 @@ mod tests {
             Some(nov26_end),
             None,
         );
-        assert_eq!(extracted_total, 2);
-        assert_eq!(events.len(), 2);
+        assert_eq!(extracted_total, 3);
+        assert_eq!(events.len(), 3);
         assert_eq!(events[0].utc_text.as_deref(), Some("2026-11-26T14:22:00Z"));
         assert_eq!(events[1].utc_text.as_deref(), Some("2026-11-26T23:10:00Z"));
+        assert_eq!(events[2].utc_text.as_deref(), Some("2026-11-26T23:55:00Z"));
     }
 }
 
