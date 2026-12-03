@@ -2366,6 +2366,70 @@ test("filterGridByIntel loads cross-file attack chains via get_intel_chain_event
   assert.ok(unifiedCtx && unifiedCtx.events.length === 2, "cross-file chain events must open in Unified Grid");
 });
 
+test("hunt time bounds and presets use true case bounds and parse UTC suffixes accurately", async () => {
+  const minEpoch = Date.parse("2026-11-25T08:00:00.000Z");
+  const maxEpoch = Date.parse("2026-11-28T22:15:30.000Z");
+
+  const app = bootApp({
+    commandHandlers: {
+      get_case_time_bounds: async () => ({
+        minEpochMs: minEpoch,
+        maxEpochMs: maxEpoch,
+        filesWithTimestamps: 3,
+      }),
+    },
+  });
+  await loadFixture(app);
+
+  // Even if Unified Grid previously showed a narrow slice (e.g. truncated 25k view),
+  // Hunt timeframe & presets must reflect true SQLite case bounds across all files.
+  await app.debug.renderUnifiedCorrelatedGridForTest(
+    [
+      {
+        fileName: "old.csv",
+        path: "C:\\logs\\old.csv",
+        rowNum: 1,
+        epochMs: Date.parse("2026-11-26T00:00:00.000Z"),
+        utcText: "2026-11-26 00:00:00",
+        rawFields: {},
+      },
+      {
+        fileName: "old.csv",
+        path: "C:\\logs\\old.csv",
+        rowNum: 2,
+        epochMs: Date.parse("2026-11-26T01:43:08.000Z"),
+        utcText: "2026-11-26 01:43:08",
+        rawFields: {},
+      },
+    ],
+    "Stale Unified View"
+  );
+
+  await app.debug.refreshCaseTimeBoundsForTest(true);
+  const spanText = app.document.getElementById("hunting-time-span-text");
+  assert.equal(spanText.textContent, "2026-11-25 08:00:00 to 2026-11-28 22:15:30 UTC");
+
+  const presetFull = app.document.getElementById("hunting-preset-full");
+  presetFull.dispatchEvent({ type: "click" });
+  await settleFrontend();
+  await new Promise((r) => setTimeout(r, 10));
+  const fromInput = app.document.getElementById("hunting-time-from");
+  const toInput = app.document.getElementById("hunting-time-to");
+  assert.equal(fromInput.value, "2026-11-25 08:00:00");
+  assert.equal(toInput.value, "2026-11-28 22:15:30");
+
+  // Date/time parsing edge cases
+  assert.equal(
+    app.debug.parseUserDateTimeToEpochForTest("2026-11-26 23:59:59 UTC", true),
+    Date.parse("2026-11-26T23:59:59.999Z")
+  );
+  assert.equal(
+    app.debug.parseUserDateTimeToEpochForTest("2026-11-26 14:30", false),
+    Date.parse("2026-11-26T14:30:00.000Z")
+  );
+});
+
+
 
 
 

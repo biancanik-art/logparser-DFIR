@@ -1895,6 +1895,14 @@ pub struct WindowedTimelineBatch {
     pub scanned_files: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CaseTimeBounds {
+    pub min_epoch_ms: Option<i64>,
+    pub max_epoch_ms: Option<i64>,
+    pub files_with_timestamps: usize,
+}
+
 fn epoch_matches_window(
     epoch_ms: Option<i64>,
     from_epoch_ms: Option<i64>,
@@ -3357,6 +3365,24 @@ pub fn collect_events_across_files_windowed(
 
         scanned_count += 1;
 
+        // Once we already hold `cap` timestamped events, only extract events whose timestamp is
+        // <= the current `cap`-th earliest timestamp, while preserving exact `file_total`.
+        let cutoff_extract_to = if precomputed_total.is_some() {
+            if let Some(cap) = max_events {
+                if all_events.len() >= cap && all_events.iter().all(|e| e.epoch_ms.is_some()) {
+                    all_events.last().and_then(|e| e.epoch_ms).map(|cutoff| {
+                        to_epoch_ms.map_or(cutoff, |t| t.min(cutoff))
+                    })
+                } else {
+                    to_epoch_ms
+                }
+            } else {
+                to_epoch_ms
+            }
+        } else {
+            to_epoch_ms
+        };
+
         let (events, extracted_total) = extract_correlated_events_for_rows_windowed(
             &conn,
             &columns,
@@ -3364,7 +3390,7 @@ pub fn collect_events_across_files_windowed(
             &file_name,
             &target.path,
             from_epoch_ms,
-            to_epoch_ms,
+            cutoff_extract_to,
             max_events,
         );
         let file_total = precomputed_total.unwrap_or(extracted_total).max(events.len());
@@ -3396,6 +3422,89 @@ pub fn collect_events_across_files_windowed(
         truncated,
         max_events: effective_cap,
         scanned_files: scanned_count,
+    }
+}
+
+/// Computes the true earliest and latest timestamps across all loaded files from SQLite without
+/// loading full rows into memory (uses `_row_time` index or `MIN`/`MAX` on timestamp columns).
+pub fn compute_case_time_bounds(targets: &[FileTarget]) -> CaseTimeBounds {
+    let mut min_epoch: Option<i64> = None;
+    let mut max_epoch: Option<i64> = None;
+    let mut files_with_timestamps = 0usize;
+
+    let mut consider = |ep: Option<i64>| {
+        if let Some(val) = ep.filter(|v| *v > 0) {
+            min_epoch = Some(min_epoch.map_or(val, |m| m.min(val)));
+            max_epoch = Some(max_epoch.map_or(val, |m| m.max(val)));
+        }
+    };
+
+    for target in targets {
+        let (_sheet, db_path) = match target.ensure_cached_db() {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        if !db_path.exists() {
+            continue;
+        }
+        let conn = match db::open(&db_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let columns = match db::load_columns(&conn) {
+            Ok(cols) => cols,
+            Err(_) => continue,
+        };
+
+        let mut file_has_ts = false;
+        if row_time_available(&conn).unwrap_or(false) {
+            if let Ok((mn, mx)) = conn.query_row(
+                "SELECT MIN(epoch_ms), MAX(epoch_ms) FROM _row_time",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            ) {
+                if mn.is_some() || mx.is_some() {
+                    file_has_ts = true;
+                    consider(mn);
+                    consider(mx);
+                }
+            }
+        }
+
+        let ts_cols = candidate_timestamp_columns(&conn, &columns);
+        // Also inspect additional timestamp columns (e.g. MFT MACB LastModified/LastAccess)
+        // when _row_time wasn't built or when the file has multiple timestamp columns.
+        if !file_has_ts || ts_cols.len() > 1 {
+            for col_name in &ts_cols {
+                let ident = db::quote_ident(col_name);
+                let sql = format!(
+                    "SELECT MIN({ident}), MAX({ident}) FROM rows WHERE {ident} IS NOT NULL AND {ident} != ''"
+                );
+                if let Ok((mn_str, mx_str)) = conn.query_row(&sql, [], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                }) {
+                    for s_opt in [mn_str, mx_str] {
+                        if let Some(s) = s_opt {
+                            let (ep, _) = time::parse_flexible_timestamp(s.trim(), true);
+                            if ep.is_some() {
+                                file_has_ts = true;
+                                consider(ep);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if file_has_ts {
+            files_with_timestamps += 1;
+        }
+    }
+
+    CaseTimeBounds {
+        min_epoch_ms: min_epoch,
+        max_epoch_ms: max_epoch,
+        files_with_timestamps,
     }
 }
 
@@ -4831,6 +4940,50 @@ mod tests {
         assert_eq!(events[0].utc_text.as_deref(), Some("2026-11-26T14:22:00Z"));
         assert_eq!(events[1].utc_text.as_deref(), Some("2026-11-26T23:10:00Z"));
         assert_eq!(events[2].utc_text.as_deref(), Some("2026-11-26T23:55:00Z"));
+    }
+
+    #[test]
+    fn test_compute_case_time_bounds_reads_true_min_max_across_all_files_and_macb_cols() {
+        let temp_dir = std::env::temp_dir().join(format!("lp_case_bounds_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let db1_path = temp_dir.join("evtx.sqlite");
+        let db2_path = temp_dir.join("mft.sqlite");
+        let _ = std::fs::remove_file(&db1_path);
+        let _ = std::fs::remove_file(&db2_path);
+
+        {
+            let conn = Connection::open(&db1_path).unwrap();
+            let cols = vec![ColumnMeta {
+                sql_name: "ts".to_string(),
+                original_name: "TimeCreated".to_string(),
+                col_index: 0,
+                inferred_type: "timestamp".to_string(),
+            }];
+            db::create_schema(&conn, &cols).unwrap();
+            db::create_row_time_table(&conn).unwrap();
+            conn.execute("INSERT INTO rows (row_num, ts) VALUES (1, '2026-11-26 00:10:00')", []).unwrap();
+            conn.execute("INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status) VALUES (1, 1795651800000, '2026-11-26T00:10:00Z', '2026-11-26 00:10:00', 'parsed')", []).unwrap();
+        }
+        {
+            let conn = Connection::open(&db2_path).unwrap();
+            let cols = vec![
+                ColumnMeta { sql_name: "created0x10".to_string(), original_name: "Created0x10".to_string(), col_index: 0, inferred_type: "timestamp".to_string() },
+                ColumnMeta { sql_name: "lastmodified0x10".to_string(), original_name: "LastModified0x10".to_string(), col_index: 1, inferred_type: "timestamp".to_string() },
+            ];
+            db::create_schema(&conn, &cols).unwrap();
+            conn.execute("INSERT INTO rows (row_num, created0x10, lastmodified0x10) VALUES (1, '2026-11-26 01:00:00', '2026-11-28 19:45:00')", []).unwrap();
+        }
+
+        let files = vec![
+            FileTarget { path: "evtx.csv".to_string(), sheet: None, cache_db_path: Some(db1_path.to_string_lossy().to_string()) },
+            FileTarget { path: "mft.csv".to_string(), sheet: None, cache_db_path: Some(db2_path.to_string_lossy().to_string()) },
+        ];
+        let bounds = compute_case_time_bounds(&files);
+        assert_eq!(bounds.files_with_timestamps, 2);
+        assert_eq!(bounds.min_epoch_ms, Some(1_795_651_800_000)); // 2026-11-26T00:10:00Z
+        assert_eq!(bounds.max_epoch_ms, Some(1_795_895_100_000)); // 2026-11-28T19:45:00Z
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 

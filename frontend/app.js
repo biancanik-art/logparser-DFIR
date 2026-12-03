@@ -271,6 +271,7 @@
     fromEpochMs: null,
     toEpochMs: null,
   };
+  let caseTimeBoundsCache = { key: "", bounds: null };
 
   // Unified Correlated Grid state
   let isUnifiedCorrelatedMode = false;
@@ -1507,8 +1508,17 @@
       return isNaN(ms) ? null : ms;
     }
 
-    let norm = str.replace(" ", "T");
-    if (!norm.endsWith("Z") && !/[+-]\d{2}:\d{2}$/.test(norm)) {
+    // Strip trailing space + UTC/GMT cleanly so e.g. "2026-11-26 23:59:59 UTC" parses deterministically
+    let clean = str.replace(/\s+(?:UTC|GMT)$/i, "").trim();
+    let norm = clean.replace(" ", "T");
+    const hasMinuteOnly = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(norm);
+    const hasWholeSecondOnly = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(norm);
+    if (hasMinuteOnly) {
+      norm += isEndOfDay ? ":59.999" : ":00.000";
+    } else if (hasWholeSecondOnly && isEndOfDay) {
+      norm += ".999";
+    }
+    if (!/[Zz]$/.test(norm) && !/[+-]\d{2}:\d{2}$/.test(norm)) {
       norm += "Z";
     }
     const ms = Date.parse(norm);
@@ -8281,6 +8291,7 @@
     if (tabId === "tab-correlation") {
       renderCorrelationScope();
       updateHuntingTimeSpanText();
+      refreshCaseTimeBounds().catch(() => {});
     }
 
     if (tabId === "tab-enrichment") {
@@ -9984,6 +9995,12 @@
     },
     runCrossBatchSearchForTest() {
       return runCrossBatchSearch();
+    },
+    refreshCaseTimeBoundsForTest(force = false) {
+      return refreshCaseTimeBounds(force);
+    },
+    parseUserDateTimeToEpochForTest(str, isEndOfDay = false) {
+      return parseUserDateTimeToEpoch(str, isEndOfDay);
     },
     restoreOrRunIntelScanForTest() {
       return restoreOrRunIntelScan();
@@ -13227,10 +13244,44 @@ If the command is benign or standard administrative activity, state that clearly
     updateVerificationUi();
   }
 
+  function currentCaseFilesKey() {
+    if (!Array.isArray(loadedFiles) || loadedFiles.length === 0) return "";
+    return loadedFiles.map((f) => `${f.path || ""}::${f.sheet || ""}`).join("\0");
+  }
+
+  async function refreshCaseTimeBounds(force = false) {
+    const key = currentCaseFilesKey();
+    if (!key) {
+      caseTimeBoundsCache = { key: "", bounds: null };
+      updateHuntingTimeSpanText();
+      return null;
+    }
+    if (!force && caseTimeBoundsCache.key === key && caseTimeBoundsCache.bounds) {
+      return caseTimeBoundsCache.bounds;
+    }
+    try {
+      const filesPayload = loadedFiles.map((f) => ({
+        path: f.path,
+        sheet: f.sheet || null,
+        cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
+      }));
+      const res = await invoke("get_case_time_bounds", { files: filesPayload });
+      if (res && res.minEpochMs && res.maxEpochMs) {
+        const bounds = { min: Number(res.minEpochMs), max: Number(res.maxEpochMs) };
+        caseTimeBoundsCache = { key, bounds };
+        updateHuntingTimeSpanText();
+        return bounds;
+      }
+    } catch (_) {
+      // Backend command may not be mocked in legacy tests; fall back cleanly.
+    }
+    return getEvidenceTimeBounds({ includeUnifiedGrid: false });
+  }
+
   function updateHuntingTimeSpanText() {
     const spanText = document.getElementById("hunting-time-span-text");
     if (!spanText) return;
-    const bounds = getEvidenceTimeBounds();
+    const bounds = getEvidenceTimeBounds({ includeUnifiedGrid: false });
     if (bounds && bounds.min && bounds.max) {
       spanText.textContent = `${formatEpochToUtcText(bounds.min)} to ${formatEpochToUtcText(bounds.max)} UTC`;
     } else {
@@ -13238,7 +13289,13 @@ If the command is benign or standard administrative activity, state that clearly
     }
   }
 
-  function getEvidenceTimeBounds() {
+  function getEvidenceTimeBounds(options = {}) {
+    const includeUnifiedGrid = options.includeUnifiedGrid !== false;
+    const key = currentCaseFilesKey();
+    if (!includeUnifiedGrid && key && caseTimeBoundsCache.key === key && caseTimeBoundsCache.bounds) {
+      return caseTimeBoundsCache.bounds;
+    }
+
     let minEpoch = null;
     let maxEpoch = null;
     const considerEpoch = (ep) => {
@@ -13249,7 +13306,7 @@ If the command is benign or standard administrative activity, state that clearly
     };
 
     const eventSources = [];
-    if (Array.isArray(unifiedCorrelatedRows) && unifiedCorrelatedRows.length > 0) {
+    if (includeUnifiedGrid && Array.isArray(unifiedCorrelatedRows) && unifiedCorrelatedRows.length > 0) {
       eventSources.push(unifiedCorrelatedRows);
     }
     if (Array.isArray(latestMasterTimelineEvents) && latestMasterTimelineEvents.length > 0) {
@@ -13264,6 +13321,14 @@ If the command is benign or standard administrative activity, state that clearly
         considerEpoch(ep);
       });
     });
+
+    if (includeUnifiedGrid && minEpoch && maxEpoch) {
+      return { min: minEpoch, max: maxEpoch };
+    }
+
+    if (key && caseTimeBoundsCache.key === key && caseTimeBoundsCache.bounds) {
+      return caseTimeBoundsCache.bounds;
+    }
 
     if ((!minEpoch || !maxEpoch) && table && typeof table.getData === "function") {
       try {
@@ -13292,6 +13357,15 @@ If the command is benign or standard administrative activity, state that clearly
     const preset24h = document.getElementById("hunting-preset-24h");
     const presetClear = document.getElementById("hunting-preset-clear");
 
+    const triggerHuntOnEnter = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runCrossBatchSearch();
+      }
+    };
+    if (fromInput) fromInput.addEventListener("keydown", triggerHuntOnEnter);
+    if (toInput) toInput.addEventListener("keydown", triggerHuntOnEnter);
+
     if (presetClear) {
       presetClear.addEventListener("click", () => {
         if (fromInput) fromInput.value = "";
@@ -13300,8 +13374,11 @@ If the command is benign or standard administrative activity, state that clearly
     }
 
     if (presetFull) {
-      presetFull.addEventListener("click", () => {
-        const bounds = getEvidenceTimeBounds();
+      presetFull.addEventListener("click", async () => {
+        let bounds = getEvidenceTimeBounds({ includeUnifiedGrid: false });
+        if (!bounds || caseTimeBoundsCache.key !== currentCaseFilesKey()) {
+          bounds = await refreshCaseTimeBounds();
+        }
         if (bounds && bounds.min && bounds.max) {
           if (fromInput) fromInput.value = formatEpochToUtcText(bounds.min);
           if (toInput) toInput.value = formatEpochToUtcText(bounds.max);
@@ -13310,8 +13387,11 @@ If the command is benign or standard administrative activity, state that clearly
     }
 
     if (preset1h) {
-      preset1h.addEventListener("click", () => {
-        const bounds = getEvidenceTimeBounds();
+      preset1h.addEventListener("click", async () => {
+        let bounds = getEvidenceTimeBounds({ includeUnifiedGrid: false });
+        if (!bounds || caseTimeBoundsCache.key !== currentCaseFilesKey()) {
+          bounds = await refreshCaseTimeBounds();
+        }
         if (bounds && bounds.max) {
           if (fromInput) fromInput.value = formatEpochToUtcText(bounds.max - 3600 * 1000);
           if (toInput) toInput.value = formatEpochToUtcText(bounds.max);
@@ -13320,8 +13400,11 @@ If the command is benign or standard administrative activity, state that clearly
     }
 
     if (preset24h) {
-      preset24h.addEventListener("click", () => {
-        const bounds = getEvidenceTimeBounds();
+      preset24h.addEventListener("click", async () => {
+        let bounds = getEvidenceTimeBounds({ includeUnifiedGrid: false });
+        if (!bounds || caseTimeBoundsCache.key !== currentCaseFilesKey()) {
+          bounds = await refreshCaseTimeBounds();
+        }
         if (bounds && bounds.max) {
           if (fromInput) fromInput.value = formatEpochToUtcText(bounds.max - 86400 * 1000);
           if (toInput) toInput.value = formatEpochToUtcText(bounds.max);
@@ -13364,6 +13447,18 @@ If the command is benign or standard administrative activity, state that clearly
     if (huntingViewTimelineBtn) {
       huntingViewTimelineBtn.addEventListener("click", () => {
         if (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0) {
+          // Clear any leftover Grid filters so Master Timeline results display unfiltered
+          activeTimeFilter = null;
+          if (timeFilterFrom) timeFilterFrom.value = "";
+          if (timeFilterTo) timeFilterTo.value = "";
+          updateTimeFilterButtonVisuals();
+          spec.search = null;
+          if (searchBox) searchBox.value = "";
+          spec.filters = [];
+          if (filterList) filterList.innerHTML = "";
+          singleFileInlineFilters.clear();
+          unifiedInlineFilters.clear();
+          syncInlineFilterInputsWithState();
           renderUnifiedCorrelatedGrid(latestMasterTimelineEvents, "Forensic Master Timeline");
           switchTab("tab-grid");
         }

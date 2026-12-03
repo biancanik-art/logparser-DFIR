@@ -3467,6 +3467,15 @@ pub async fn get_unified_batch_events_windowed(
 }
 
 #[tauri::command]
+pub async fn get_case_time_bounds(
+    files: Vec<FileTarget>,
+) -> Result<analyst::CaseTimeBounds, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(analyst::compute_case_time_bounds(&files)))
+        .await
+        .map_err(|e| format!("get_case_time_bounds join error: {e}"))?
+}
+
+#[tauri::command]
 pub async fn export_unified_multisheet_xlsx(
     files: Vec<FileTarget>,
     events: Option<Vec<analyst::CorrelatedTimelineEvent>>,

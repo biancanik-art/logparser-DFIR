@@ -966,10 +966,90 @@ fn load_timestamp_source_batch(
     Ok(batch)
 }
 
+fn parse_two_digits(b: &[u8]) -> Option<u32> {
+    let d0 = b[0].wrapping_sub(b'0');
+    let d1 = b[1].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 {
+        Some((d0 as u32) * 10 + (d1 as u32))
+    } else {
+        None
+    }
+}
+
+fn parse_four_digits(b: &[u8]) -> Option<i32> {
+    let hi = parse_two_digits(&b[0..2])? as i32;
+    let lo = parse_two_digits(&b[2..4])? as i32;
+    Some(hi * 100 + lo)
+}
+
+/// Fast ASCII path for standard ISO / KAPE / Zimmerman timestamps (`YYYY-MM-DD[T ]HH:MM:SS[.frac][Z]`),
+/// avoiding 20+ sequential chrono format string parses on every cell in multi-million-cell hunts.
+fn parse_iso_like_fast(trimmed: &str) -> Option<ParsedTimestamp> {
+    let b = trimmed.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    if !((b[4] == b'-' && b[7] == b'-') || (b[4] == b'/' && b[7] == b'/')) {
+        return None;
+    }
+    if !(b[10] == b'T' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year = parse_four_digits(&b[0..4])?;
+    let month = parse_two_digits(&b[5..7])?;
+    let day = parse_two_digits(&b[8..10])?;
+    let hour = parse_two_digits(&b[11..13])?;
+    let min = parse_two_digits(&b[14..16])?;
+    let sec = parse_two_digits(&b[17..19])?;
+
+    let mut pos = 19usize;
+    let mut nano = 0u32;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        let mut mul = 100_000_000u32;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if mul > 0 {
+                nano += ((b[pos] - b'0') as u32) * mul;
+                mul /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+
+    let is_utc_z = if pos < b.len() && (b[pos] == b'Z' || b[pos] == b'z') {
+        pos += 1;
+        true
+    } else {
+        false
+    };
+
+    if pos != b.len() {
+        // Trailing timezone offset (e.g. +02:00) or AM/PM: let full parser handle it.
+        return None;
+    }
+
+    let naive = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_nano_opt(hour, min, sec, nano)?;
+    if is_utc_z {
+        Some(ParsedTimestamp::Absolute {
+            utc: Utc.from_utc_datetime(&naive),
+            parse_status: "explicit_offset",
+        })
+    } else {
+        Some(ParsedTimestamp::Naive(naive))
+    }
+}
+
 fn parse_timestamp(value: &str, date_convention: Option<DateConvention>) -> ParsedTimestamp {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return ParsedTimestamp::Blank;
+    }
+    if let Some(fast) = parse_iso_like_fast(trimmed) {
+        return fast;
     }
     if let Some(utc) = parse_epoch(trimmed) {
         return ParsedTimestamp::Absolute {

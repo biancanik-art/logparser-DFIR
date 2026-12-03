@@ -78,6 +78,7 @@ pub fn run() {
             commands::get_unified_ioc_events,
             commands::get_unified_batch_events,
             commands::get_unified_batch_events_windowed,
+            commands::get_case_time_bounds,
             commands::export_unified_multisheet_xlsx,
             commands::get_row_raw_details,
             commands::scan_all_files_intel_matches,
