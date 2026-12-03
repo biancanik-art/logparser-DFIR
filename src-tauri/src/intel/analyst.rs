@@ -1919,6 +1919,58 @@ fn epoch_matches_window(
     true
 }
 
+fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
+    if col.inferred_type == "blob" {
+        return false;
+    }
+    let lower = col.original_name.to_lowercase();
+    let is_excluded = lower.contains("timezone")
+        || lower.contains("time_zone")
+        || lower.contains("timeout")
+        || lower.contains("uptime")
+        || lower.contains("runtime")
+        || lower.contains("time_taken")
+        || lower.contains("timetaken")
+        || lower.contains("timedelta")
+        || lower.contains("duration")
+        || lower.contains("elapsed")
+        || lower.contains("offset")
+        || lower.contains("dateformat")
+        || lower.contains("timestamp_format");
+    if is_excluded {
+        return false;
+    }
+    if col.inferred_type == "timestamp" {
+        return true;
+    }
+    lower.contains("time")
+        || lower.contains("date")
+        || lower.contains("created")
+        || lower.contains("modified")
+        || lower.contains("accessed")
+        || lower.contains("changed")
+        || lower.contains("lastwrite")
+        || lower.contains("last_seen")
+        || lower.contains("first_seen")
+}
+
+fn candidate_timestamp_columns(conn: &Connection, columns: &[ColumnMeta]) -> Vec<String> {
+    let mut ts_cols: Vec<String> = Vec::new();
+    if let Ok(roles) = load_active_roles(conn) {
+        for (role, sql_name) in roles {
+            if role == "timestamp" && !ts_cols.contains(&sql_name) {
+                ts_cols.push(sql_name);
+            }
+        }
+    }
+    for col in columns {
+        if is_candidate_timestamp_column(col) && !ts_cols.contains(&col.sql_name) {
+            ts_cols.push(col.sql_name.clone());
+        }
+    }
+    ts_cols
+}
+
 fn find_matching_timeline_rows(
     conn: &Connection,
     keywords: &[String],
@@ -1939,8 +1991,14 @@ fn find_matching_timeline_rows_bounded(
     let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
     if keywords.is_empty() {
         let has_time = row_time_available(conn)?;
-        if has_window && has_time {
-            // Use idx_row_time_epoch directly so large files only touch the requested date range.
+        let multi_ts_cols = if has_window {
+            candidate_timestamp_columns(conn, columns)
+        } else {
+            Vec::new()
+        };
+
+        // Fast path: single normalized timestamp column uses idx_row_time_epoch directly.
+        if has_window && has_time && multi_ts_cols.len() <= 1 {
             let total: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM _row_time
                  WHERE (?1 IS NULL OR epoch_ms >= ?1)
@@ -1973,6 +2031,71 @@ fn find_matching_timeline_rows_bounded(
                 res
             };
             return Ok((rows, Some(total.max(0) as usize)));
+        }
+
+        // Multi-timestamp path (e.g., MFT MACB CSVs with Created0x10 / LastModified0x10 /
+        // LastAccess0x10 / LastRecordChange0x10) or unnormalized tables: a row matches if ANY
+        // timestamp column falls within [from_epoch_ms, to_epoch_ms].
+        if has_window && !multi_ts_cols.is_empty() {
+            let mut select_sql = String::new();
+            for c in &multi_ts_cols {
+                select_sql.push_str(&format!(", r.{}", db::quote_ident(c)));
+            }
+            let sql = if has_time {
+                format!(
+                    "SELECT r.row_num, rt.epoch_ms {select_sql}
+                     FROM rows r
+                     LEFT JOIN _row_time rt ON rt.row_num = r.row_num
+                     ORDER BY r.row_num ASC"
+                )
+            } else {
+                format!(
+                    "SELECT r.row_num, NULL {select_sql}
+                     FROM rows r
+                     ORDER BY r.row_num ASC"
+                )
+            };
+
+            let mut matched_rows: Vec<(i64, i64)> = Vec::new();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows_iter = stmt.query([])?;
+            while let Some(r) = rows_iter.next()? {
+                let row_num: i64 = r.get(0)?;
+                let rt_epoch: Option<i64> = r.get(1).ok().flatten();
+                let mut matched_epoch: Option<i64> = if epoch_matches_window(rt_epoch, from_epoch_ms, to_epoch_ms) {
+                    rt_epoch
+                } else {
+                    None
+                };
+
+                if matched_epoch.is_none() {
+                    for idx in 0..multi_ts_cols.len() {
+                        if let Ok(Some(raw_val)) = r.get::<_, Option<String>>(2 + idx) {
+                            let trimmed = raw_val.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let (ep, _) = time::parse_flexible_timestamp(trimmed, true);
+                            if epoch_matches_window(ep, from_epoch_ms, to_epoch_ms) {
+                                matched_epoch = ep;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ep) = matched_epoch {
+                    matched_rows.push((ep, row_num));
+                }
+            }
+
+            matched_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let total = matched_rows.len();
+            let row_ids: Vec<i64> = match max_events {
+                Some(cap) => matched_rows.into_iter().take(cap).map(|(_, rn)| rn).collect(),
+                None => matched_rows.into_iter().map(|(_, rn)| rn).collect(),
+            };
+            return Ok((row_ids, Some(total)));
         }
 
         if !has_window {
@@ -2829,6 +2952,12 @@ pub fn extract_correlated_events_for_rows_windowed(
 
     let has_time = row_time_available(conn).unwrap_or(false);
     let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
+    let multi_ts_cols = if has_window {
+        candidate_timestamp_columns(conn, columns)
+    } else {
+        Vec::new()
+    };
+    let use_single_row_time_sql = has_time && multi_ts_cols.len() <= 1;
     let roles = load_active_roles(conn).unwrap_or_default();
     let role_map: HashMap<String, String> = roles.into_iter().collect();
     let resolved = resolve_timeline_columns(columns, &role_map);
@@ -2848,10 +2977,9 @@ pub fn extract_correlated_events_for_rows_windowed(
     }
     let _ = conn.execute_batch("RELEASE SAVEPOINT _lp_timeline_tmp;");
 
-    // Compute exact file-level matched count up front when _row_time is available so we can
-    // apply SQL LIMIT without losing the true total match count.
+    // Compute exact file-level matched count up front when single-column _row_time is used.
     let mut sql_total_matched: Option<usize> = None;
-    if has_time {
+    if use_single_row_time_sql {
         if has_window {
             if let Ok(cnt) = conn.query_row(
                 "SELECT COUNT(*)
@@ -2871,6 +2999,8 @@ pub fn extract_correlated_events_for_rows_windowed(
         } else {
             sql_total_matched = Some(row_ids.len());
         }
+    } else if !has_window {
+        sql_total_matched = Some(row_ids.len());
     }
 
     // Build ordered list of unique columns to query
@@ -2910,9 +3040,8 @@ pub fn extract_correlated_events_for_rows_windowed(
     }
 
     let limit_clause = if let Some(cap) = max_events {
-        // When !has_time && has_window, we must scan rows to parse raw timestamps & filter
-        // before applying the cap; otherwise SQL LIMIT avoids materializing excess rows.
-        if has_time || !has_window {
+        // When filtering across multiple/unnormalized timestamp columns, scan rows before capping.
+        if use_single_row_time_sql || !has_window {
             format!(" LIMIT {cap}")
         } else {
             String::new()
@@ -2921,7 +3050,7 @@ pub fn extract_correlated_events_for_rows_windowed(
         String::new()
     };
 
-    let query = if has_time && has_window {
+    let query = if use_single_row_time_sql && has_window {
         format!(
             "SELECT r.row_num, rt.epoch_ms, rt.utc_text {select_sql}
              FROM _timeline_temp t
@@ -2987,7 +3116,7 @@ pub fn extract_correlated_events_for_rows_windowed(
     let mut fallback_matched_count: usize = 0;
 
     if let Ok(mut stmt) = conn.prepare(&query) {
-        let mut rows_iter = if has_time && has_window {
+        let mut rows_iter = if use_single_row_time_sql && has_window {
             stmt.query(rusqlite::params![from_epoch_ms, to_epoch_ms])
         } else {
             stmt.query([])
@@ -3022,8 +3151,34 @@ pub fn extract_correlated_events_for_rows_windowed(
                 }
 
                 // Filter BEFORE allocating raw_fields or parsing raw_evidence JSON.
-                if !has_time && has_window && !epoch_matches_window(final_epoch, from_epoch_ms, to_epoch_ms) {
-                    continue;
+                // When multiple timestamp columns exist (e.g. MFT MACB), match if ANY timestamp column
+                // falls within [from_epoch_ms, to_epoch_ms] and promote that timestamp for display/sorting.
+                if !use_single_row_time_sql && has_window {
+                    let mut matched_any = epoch_matches_window(final_epoch, from_epoch_ms, to_epoch_ms);
+                    if !matched_any {
+                        for ts_col in &multi_ts_cols {
+                            if let Some(&idx) = col_idx_map.get(ts_col) {
+                                if let Ok(Some(val)) = r.get::<_, Option<String>>(idx) {
+                                    let trimmed = val.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    let (fe, fu) = time::parse_flexible_timestamp(trimmed, true);
+                                    if epoch_matches_window(fe, from_epoch_ms, to_epoch_ms) {
+                                        final_epoch = fe;
+                                        if fu.is_some() {
+                                            final_utc = fu;
+                                        }
+                                        matched_any = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !matched_any {
+                        continue;
+                    }
                 }
 
                 fallback_matched_count += 1;
@@ -4562,6 +4717,102 @@ mod tests {
         assert_eq!(total, 6, "exact window match count must be preserved under IPC cap");
         assert_eq!(events.len(), 3, "extracted events must obey IPC cap");
         assert_eq!(events.iter().map(|e| e.row_num).collect::<Vec<_>>(), vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn test_windowed_timeline_matches_any_mft_macb_timestamp_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        let cols = vec![
+            ColumnMeta {
+                sql_name: "created0x10".to_string(),
+                original_name: "Created0x10".to_string(),
+                col_index: 0,
+                inferred_type: "timestamp".to_string(),
+            },
+            ColumnMeta {
+                sql_name: "lastmodified0x10".to_string(),
+                original_name: "LastModified0x10".to_string(),
+                col_index: 1,
+                inferred_type: "timestamp".to_string(),
+            },
+            ColumnMeta {
+                sql_name: "lastaccess0x10".to_string(),
+                original_name: "LastAccess0x10".to_string(),
+                col_index: 2,
+                inferred_type: "timestamp".to_string(),
+            },
+            ColumnMeta {
+                sql_name: "filename".to_string(),
+                original_name: "FileName".to_string(),
+                col_index: 3,
+                inferred_type: "text".to_string(),
+            },
+        ];
+        db::create_schema(&conn, &cols).unwrap();
+        db::create_row_time_table(&conn).unwrap();
+
+        let nov26_start = 1_795_651_200_000_i64; // 2026-11-26T00:00:00Z
+        let nov26_end = 1_795_737_599_999_i64; // 2026-11-26T23:59:59.999Z
+        let old_epoch = 1_577_836_800_000_i64; // 2020-01-01T00:00:00Z
+
+        // Row 1: Created in 2020, Modified on 2026-11-26 -> MUST match 2026-11-26!
+        conn.execute(
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, filename)
+             VALUES (1, '2020-01-01 00:00:00', '2026-11-26 14:22:00', '2026-11-27 01:00:00', 'payload.exe')",
+            [],
+        )
+        .unwrap();
+        // Row 2: Created in 2020, Accessed on 2026-11-26 -> MUST match 2026-11-26!
+        conn.execute(
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, filename)
+             VALUES (2, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2026-11-26 23:10:00', 'notes.txt')",
+            [],
+        )
+        .unwrap();
+        // Row 3: All timestamps outside 2026-11-26 -> MUST NOT match
+        conn.execute(
+            "INSERT INTO rows (row_num, created0x10, lastmodified0x10, lastaccess0x10, filename)
+             VALUES (3, '2020-01-01 00:00:00', '2020-01-02 00:00:00', '2026-11-27 00:00:05', 'benign.dll')",
+            [],
+        )
+        .unwrap();
+
+        // Simulate _row_time having been normalized only on Created0x10 (all in 2020)
+        for rn in 1_i64..=3 {
+            conn.execute(
+                "INSERT INTO _row_time (row_num, epoch_ms, utc_text, source_text, parse_status)
+                 VALUES (?1, ?2, '2020-01-01T00:00:00Z', '2020-01-01 00:00:00', 'parsed')",
+                rusqlite::params![rn, old_epoch],
+            )
+            .unwrap();
+        }
+
+        let (ids, total) = find_matching_timeline_rows_bounded(
+            &conn,
+            &[],
+            &cols,
+            Some(nov26_start),
+            Some(nov26_end),
+            None,
+        )
+        .unwrap();
+        assert_eq!(total, Some(2));
+        assert_eq!(ids, vec![1, 2], "must find both Modified and Accessed hits on 2026-11-26");
+
+        let (events, extracted_total) = extract_correlated_events_for_rows_windowed(
+            &conn,
+            &cols,
+            &ids,
+            "MFT.csv",
+            "C:/cases/MFT.csv",
+            Some(nov26_start),
+            Some(nov26_end),
+            None,
+        );
+        assert_eq!(extracted_total, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].utc_text.as_deref(), Some("2026-11-26T14:22:00Z"));
+        assert_eq!(events[1].utc_text.as_deref(), Some("2026-11-26T23:10:00Z"));
     }
 }
 
