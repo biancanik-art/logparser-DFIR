@@ -1053,7 +1053,11 @@
         "disable defender",
         "impair defenses",
         "antivirus exclusion",
-        "amsi bypass"
+        "amsi bypass",
+        "sentinelctl",
+        "disable edr",
+        "stop auditd",
+        "setenforce 0"
       ],
       "keywords": [
         {
@@ -1166,6 +1170,94 @@
             "text_evidence"
           ],
           "score": 80
+        },
+        {
+          "id": "t1562_001_sentinelctl",
+          "pattern": "sentinelctl",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_001_stop_auditd",
+          "pattern": "systemctl stop auditd",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_001_disable_auditd",
+          "pattern": "systemctl disable auditd",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_001_stop_falcon",
+          "pattern": "systemctl stop falcon-sensor",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_001_stop_sentinelone",
+          "pattern": "systemctl stop sentinelone",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_001_setenforce_0",
+          "pattern": "setenforce 0",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_001_auditctl_e0",
+          "pattern": "auditctl -e 0",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_001_service_auditd_stop",
+          "pattern": "service auditd stop",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
         }
       ]
     },
@@ -2299,7 +2391,10 @@
       "aliases": [
         "tool transfer",
         "download cradle",
-        "certutil download"
+        "certutil download",
+        "wget",
+        "curl download",
+        "scp transfer"
       ],
       "keywords": [
         {
@@ -2383,6 +2478,83 @@
             "text_evidence"
           ],
           "score": 40
+        },
+        {
+          "id": "t1105_wget_http",
+          "pattern": "wget http",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1105_curl_o_lower",
+          "pattern": "curl -o ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1105_curl_fssl",
+          "pattern": "curl -fsSL",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1105_pipe_sh",
+          "pattern": "| sh",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1105_pipe_bash",
+          "pattern": "| bash",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1105_scp_word",
+          "pattern": "scp ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1105_tftp_word",
+          "pattern": "tftp",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
         }
       ]
     },
@@ -2439,7 +2611,10 @@
       "aliases": [
         "tunneling",
         "chisel",
-        "ngrok tunnel"
+        "ngrok tunnel",
+        "ngrok",
+        "socat",
+        "ssh tunnel"
       ],
       "keywords": [
         {
@@ -2463,6 +2638,94 @@
             "text_evidence"
           ],
           "score": 75
+        },
+        {
+          "id": "t1572_ssh_r",
+          "pattern": "ssh -R ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1572_ssh_l",
+          "pattern": "ssh -L ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1572_ssh_d",
+          "pattern": "ssh -D ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1572_chisel",
+          "pattern": "chisel",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1572_ngrok",
+          "pattern": "ngrok",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1572_socat",
+          "pattern": "socat",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1572_frpc",
+          "pattern": "frpc",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1572_ligolo",
+          "pattern": "ligolo",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
         }
       ]
     },
@@ -4711,6 +4974,2042 @@
           "score": 55
         }
       ]
+    },
+    {
+      "techniqueId": "T1136.001",
+      "name": "Create Account: Local Account",
+      "tactics": [
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        }
+      ],
+      "aliases": [
+        "create local account",
+        "useradd",
+        "adduser",
+        "new linux user"
+      ],
+      "keywords": [
+        {
+          "id": "t1136_001_useradd",
+          "pattern": "useradd",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1136_001_adduser",
+          "pattern": "adduser",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1136_001_audit_add_user",
+          "pattern": "ADD_USER",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1136_001_new_user_colon",
+          "pattern": "new user:",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1136_001_net_user_add",
+          "pattern": "net user /add",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1136_001_dscl_create",
+          "pattern": "dscl . -create",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1098.004",
+      "name": "Account Manipulation: SSH Authorized Keys",
+      "tactics": [
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        },
+        {
+          "id": "TA0004",
+          "name": "Privilege Escalation"
+        }
+      ],
+      "aliases": [
+        "ssh authorized_keys",
+        "ssh key persistence"
+      ],
+      "keywords": [
+        {
+          "id": "t1098_004_authorized_keys",
+          "pattern": "authorized_keys",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1098_004_ssh_keygen",
+          "pattern": "ssh-keygen",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1098_004_id_rsa_pub",
+          "pattern": "id_rsa.pub",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1098_004_id_ed25519_pub",
+          "pattern": "id_ed25519.pub",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 70
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1053.003",
+      "name": "Scheduled Task/Job: Cron",
+      "tactics": [
+        {
+          "id": "TA0002",
+          "name": "Execution"
+        },
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        },
+        {
+          "id": "TA0004",
+          "name": "Privilege Escalation"
+        }
+      ],
+      "aliases": [
+        "cron job",
+        "crontab persistence",
+        "linux cron"
+      ],
+      "keywords": [
+        {
+          "id": "t1053_003_crontab_e",
+          "pattern": "crontab -e",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1053_003_crontab_l",
+          "pattern": "crontab -l",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1053_003_crontab_r",
+          "pattern": "crontab -r",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1053_003_etc_cron_d",
+          "pattern": "/etc/cron.d",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1053_003_etc_cron_daily",
+          "pattern": "/etc/cron.daily",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1053_003_var_spool_cron",
+          "pattern": "/var/spool/cron",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1053_003_crontab_proc",
+          "pattern": "crontab[",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1053_003_crontab_replace",
+          "pattern": ") REPLACE (",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1548.003",
+      "name": "Abuse Elevation Control Mechanism: Sudo and Sudo Caching",
+      "tactics": [
+        {
+          "id": "TA0004",
+          "name": "Privilege Escalation"
+        },
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "sudoers abuse",
+        "su to root",
+        "privilege escalation sudo"
+      ],
+      "keywords": [
+        {
+          "id": "t1548_003_sudoers",
+          "pattern": "/etc/sudoers",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1548_003_visudo",
+          "pattern": "visudo",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1548_003_nopasswd",
+          "pattern": "NOPASSWD",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1548_003_su_to_root",
+          "pattern": "su: (to root)",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1548_003_session_root",
+          "pattern": "session opened for user root",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1548_003_sudo_i",
+          "pattern": "sudo -i",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1548_003_sudo_su",
+          "pattern": "sudo su",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1548_003_dzdo",
+          "pattern": "dzdo ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1562.004",
+      "name": "Impair Defenses: Disable or Modify System Firewall",
+      "tactics": [
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "disable firewall",
+        "iptables flush",
+        "netfilter_cfg"
+      ],
+      "keywords": [
+        {
+          "id": "t1562_004_iptables_f",
+          "pattern": "iptables -F",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_004_iptables_x",
+          "pattern": "iptables -X",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_004_iptables_flush",
+          "pattern": "iptables --flush",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_004_nft_flush",
+          "pattern": "nft flush",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_004_ufw_disable",
+          "pattern": "ufw disable",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_004_firewall_cmd",
+          "pattern": "firewall-cmd",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1562_004_netfilter_cfg",
+          "pattern": "NETFILTER_CFG",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1562_004_stop_firewalld",
+          "pattern": "systemctl stop firewalld",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_004_stop_ufw",
+          "pattern": "systemctl stop ufw",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1562.008",
+      "name": "Impair Defenses: Disable or Modify Cloud Logs",
+      "tactics": [
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "cloudtrail disable",
+        "stop cloud logging"
+      ],
+      "keywords": [
+        {
+          "id": "t1562_008_stoplogging",
+          "pattern": "StopLogging",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_008_deletetrail",
+          "pattern": "DeleteTrail",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_008_deleteflowlogs",
+          "pattern": "DeleteFlowLogs",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1562_008_updatetrail",
+          "pattern": "UpdateTrail",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1562_008_deleteloggroup",
+          "pattern": "DeleteLogGroup",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1562_008_putbucketlogging",
+          "pattern": "PutBucketLogging",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1070.002",
+      "name": "Indicator Removal: Clear Linux or Mac System Logs",
+      "tactics": [
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "clear linux logs",
+        "truncate var log",
+        "journalctl vacuum"
+      ],
+      "keywords": [
+        {
+          "id": "t1070_002_redir_var_log",
+          "pattern": "> /var/log",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_002_truncate_var_log",
+          "pattern": "truncate -s 0",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1070_002_rm_var_log",
+          "pattern": "rm -f /var/log",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_002_rm_rf_var_log",
+          "pattern": "rm -rf /var/log",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1070_002_journalctl_vacuum",
+          "pattern": "journalctl --vacuum",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1070_002_shred",
+          "pattern": "shred ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1070.003",
+      "name": "Indicator Removal: Clear Command History",
+      "tactics": [
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "clear bash history",
+        "unset histfile",
+        "history -c"
+      ],
+      "keywords": [
+        {
+          "id": "t1070_003_history_c",
+          "pattern": "history -c",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_003_unset_histfile",
+          "pattern": "unset HISTFILE",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_003_histfile_null",
+          "pattern": "HISTFILE=/dev/null",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_003_rm_bash_history",
+          "pattern": "rm .bash_history",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_003_rm_f_bash_history",
+          "pattern": "rm -f ~/.bash_history",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_003_set_plus_o_history",
+          "pattern": "set +o history",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1070_003_histsize_0",
+          "pattern": "HISTSIZE=0",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1059.004",
+      "name": "Command and Scripting Interpreter: Unix Shell",
+      "tactics": [
+        {
+          "id": "TA0002",
+          "name": "Execution"
+        }
+      ],
+      "aliases": [
+        "unix shell",
+        "reverse shell",
+        "bash",
+        "sh -c"
+      ],
+      "keywords": [
+        {
+          "id": "t1059_004_dev_tcp",
+          "pattern": "/dev/tcp/",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1059_004_bash_i",
+          "pattern": "bash -i",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1059_004_bash_c",
+          "pattern": "bash -c",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1059_004_sh_c",
+          "pattern": "sh -c",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1059_004_import_pty",
+          "pattern": "import pty",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1059_004_python_c",
+          "pattern": "python -c",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1059_004_python3_c",
+          "pattern": "python3 -c",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1059_004_perl_e",
+          "pattern": "perl -e",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1059_004_base64_d",
+          "pattern": "base64 -d",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1059_004_base64_decode",
+          "pattern": "base64 --decode",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1059_004_nc_e",
+          "pattern": "nc -e",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1059_004_mkfifo",
+          "pattern": "mkfifo ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1222.002",
+      "name": "File and Directory Permissions Modification: Linux and Mac",
+      "tactics": [
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "chmod +x",
+        "chmod 777",
+        "chattr"
+      ],
+      "keywords": [
+        {
+          "id": "t1222_002_chmod_x",
+          "pattern": "chmod +x",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1222_002_chmod_777",
+          "pattern": "chmod 777",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1222_002_chmod_s",
+          "pattern": "chmod +s",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1222_002_chmod_us",
+          "pattern": "chmod u+s",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1222_002_chattr",
+          "pattern": "chattr",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1543.002",
+      "name": "Create or Modify System Process: Systemd Service",
+      "tactics": [
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        },
+        {
+          "id": "TA0004",
+          "name": "Privilege Escalation"
+        }
+      ],
+      "aliases": [
+        "systemd service",
+        "systemctl enable"
+      ],
+      "keywords": [
+        {
+          "id": "t1543_002_etc_systemd",
+          "pattern": "/etc/systemd/system/",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1543_002_lib_systemd",
+          "pattern": "/lib/systemd/system/",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1543_002_systemctl_enable",
+          "pattern": "systemctl enable",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1543_002_daemon_reload",
+          "pattern": "systemctl daemon-reload",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1021.004",
+      "name": "Remote Services: SSH",
+      "tactics": [
+        {
+          "id": "TA0008",
+          "name": "Lateral Movement"
+        }
+      ],
+      "aliases": [
+        "ssh login",
+        "accepted publickey",
+        "accepted password"
+      ],
+      "keywords": [
+        {
+          "id": "t1021_004_accepted_pw",
+          "pattern": "Accepted password for",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1021_004_accepted_pk",
+          "pattern": "Accepted publickey for",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 60
+        },
+        {
+          "id": "t1021_004_accepted_ki",
+          "pattern": "Accepted keyboard-interactive",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1021_004_ssh_i",
+          "pattern": "ssh -i ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1110",
+      "name": "Brute Force",
+      "tactics": [
+        {
+          "id": "TA0006",
+          "name": "Credential Access"
+        }
+      ],
+      "aliases": [
+        "failed password",
+        "ssh brute force",
+        "authentication failure"
+      ],
+      "keywords": [
+        {
+          "id": "t1110_failed_password",
+          "pattern": "Failed password for",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1110_auth_failure",
+          "pattern": "authentication failure",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1110_invalid_user",
+          "pattern": "Invalid user ",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1110_max_auth_attempts",
+          "pattern": "maximum authentication attempts",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1110_too_many_auth",
+          "pattern": "Too many authentication failures",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1003.008",
+      "name": "OS Credential Dumping: /etc/passwd and /etc/shadow",
+      "tactics": [
+        {
+          "id": "TA0006",
+          "name": "Credential Access"
+        }
+      ],
+      "aliases": [
+        "etc shadow",
+        "passwd shadow dump"
+      ],
+      "keywords": [
+        {
+          "id": "t1003_008_etc_shadow",
+          "pattern": "/etc/shadow",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1003_008_etc_gshadow",
+          "pattern": "/etc/gshadow",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1003_008_unshadow",
+          "pattern": "unshadow",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1003_008_cat_passwd",
+          "pattern": "cat /etc/passwd",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1046",
+      "name": "Network Service Discovery",
+      "tactics": [
+        {
+          "id": "TA0007",
+          "name": "Discovery"
+        }
+      ],
+      "aliases": [
+        "port scan",
+        "nmap",
+        "masscan"
+      ],
+      "keywords": [
+        {
+          "id": "t1046_nmap",
+          "pattern": "nmap",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1046_masscan",
+          "pattern": "masscan",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1046_zmap",
+          "pattern": "zmap",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1046_rustscan",
+          "pattern": "rustscan",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1046_nc_zv",
+          "pattern": "nc -zv",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1496",
+      "name": "Resource Hijacking",
+      "tactics": [
+        {
+          "id": "TA0040",
+          "name": "Impact"
+        }
+      ],
+      "aliases": [
+        "cryptominer",
+        "xmrig",
+        "stratum+tcp"
+      ],
+      "keywords": [
+        {
+          "id": "t1496_xmrig",
+          "pattern": "xmrig",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 95
+        },
+        {
+          "id": "t1496_stratum_tcp",
+          "pattern": "stratum+tcp://",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 95
+        },
+        {
+          "id": "t1496_stratum_ssl",
+          "pattern": "stratum+ssl://",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 95
+        },
+        {
+          "id": "t1496_minerd",
+          "pattern": "minerd",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1496_cpuminer",
+          "pattern": "cpuminer",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1496_kinsing",
+          "pattern": "kinsing",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 95
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1574.006",
+      "name": "Hijack Execution Flow: Dynamic Linker Hijacking",
+      "tactics": [
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        },
+        {
+          "id": "TA0004",
+          "name": "Privilege Escalation"
+        },
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "ld_preload",
+        "ld.so.preload"
+      ],
+      "keywords": [
+        {
+          "id": "t1574_006_ld_preload",
+          "pattern": "LD_PRELOAD",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1574_006_etc_ld_so_preload",
+          "pattern": "/etc/ld.so.preload",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "file_name",
+            "text_evidence"
+          ],
+          "score": 90
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1072",
+      "name": "Software Deployment Tools",
+      "tactics": [
+        {
+          "id": "TA0002",
+          "name": "Execution"
+        },
+        {
+          "id": "TA0008",
+          "name": "Lateral Movement"
+        }
+      ],
+      "aliases": [
+        "salt minion",
+        "saltstack",
+        "cmd.run",
+        "ansible",
+        "ssm runcommand"
+      ],
+      "keywords": [
+        {
+          "id": "t1072_salt_call",
+          "pattern": "salt-call",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1072_salt_cmd_run",
+          "pattern": "cmd.run",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1072_salt_cmd_script",
+          "pattern": "cmd.script",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1072_salt_state_apply",
+          "pattern": "state.apply",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1072_salt_executing_cmd",
+          "pattern": "Executing command",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1072_ansible",
+          "pattern": "ansible-playbook",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1072_aws_runshellscript",
+          "pattern": "AWS-RunShellScript",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1072_ssm_sendcommand",
+          "pattern": "SendCommand",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1609",
+      "name": "Container Administration Command",
+      "tactics": [
+        {
+          "id": "TA0002",
+          "name": "Execution"
+        }
+      ],
+      "aliases": [
+        "kubectl exec",
+        "docker exec"
+      ],
+      "keywords": [
+        {
+          "id": "t1609_kubectl_exec",
+          "pattern": "kubectl exec",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1609_docker_exec",
+          "pattern": "docker exec",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1609_crictl_exec",
+          "pattern": "crictl exec",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1610",
+      "name": "Deploy Container",
+      "tactics": [
+        {
+          "id": "TA0002",
+          "name": "Execution"
+        },
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "privileged container",
+        "nsenter"
+      ],
+      "keywords": [
+        {
+          "id": "t1610_docker_privileged",
+          "pattern": "docker run --privileged",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1610_pid_host",
+          "pattern": "--pid=host",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1610_nsenter",
+          "pattern": "nsenter",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "process_name",
+            "text_evidence"
+          ],
+          "score": 80
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1505.003",
+      "name": "Server Software Component: Web Shell",
+      "tactics": [
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        }
+      ],
+      "aliases": [
+        "webshell",
+        "jsp shell",
+        "tomcat deploy"
+      ],
+      "keywords": [
+        {
+          "id": "t1505_003_cmd_whoami",
+          "pattern": "cmd=whoami",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1505_003_cmd_id",
+          "pattern": "cmd=id",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1505_003_webshell",
+          "pattern": "webshell",
+          "match": "word",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1505_003_manager_deploy",
+          "pattern": "/manager/text/deploy",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1505_003_eval_b64",
+          "pattern": "eval(base64_decode",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1505_003_c99_php",
+          "pattern": "c99.php",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 90
+        },
+        {
+          "id": "t1505_003_r57_php",
+          "pattern": "r57.php",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 90
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1190",
+      "name": "Exploit Public-Facing Application",
+      "tactics": [
+        {
+          "id": "TA0001",
+          "name": "Initial Access"
+        }
+      ],
+      "aliases": [
+        "web exploit",
+        "path traversal",
+        "log4j",
+        "sqli"
+      ],
+      "keywords": [
+        {
+          "id": "t1190_jndi",
+          "pattern": "${jndi:",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 95
+        },
+        {
+          "id": "t1190_dotdot",
+          "pattern": "../../",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1190_etc_passwd_uri",
+          "pattern": "/etc/passwd",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1190_union_select",
+          "pattern": "union select",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1190_manager_html",
+          "pattern": "/manager/html",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1190_actuator",
+          "pattern": "/actuator/",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1190_dotenv",
+          "pattern": "/.env",
+          "match": "substring",
+          "columns": [
+            "command_line",
+            "text_evidence",
+            "file_name"
+          ],
+          "score": 70
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1078.004",
+      "name": "Valid Accounts: Cloud Accounts",
+      "tactics": [
+        {
+          "id": "TA0001",
+          "name": "Initial Access"
+        },
+        {
+          "id": "TA0003",
+          "name": "Persistence"
+        },
+        {
+          "id": "TA0004",
+          "name": "Privilege Escalation"
+        },
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "aws cloudtrail",
+        "azure entra",
+        "cloud iam"
+      ],
+      "keywords": [
+        {
+          "id": "t1078_004_console_login",
+          "pattern": "ConsoleLogin",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1078_004_create_access_key",
+          "pattern": "CreateAccessKey",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 85
+        },
+        {
+          "id": "t1078_004_create_user",
+          "pattern": "CreateUser",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1078_004_attach_user_policy",
+          "pattern": "AttachUserPolicy",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1078_004_put_user_policy",
+          "pattern": "PutUserPolicy",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1078_004_assume_role",
+          "pattern": "AssumeRole",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 65
+        },
+        {
+          "id": "t1078_004_get_secret_value",
+          "pattern": "GetSecretValue",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1078_004_modify_instance_attr",
+          "pattern": "ModifyInstanceAttribute",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1078_004_get_password_data",
+          "pattern": "GetPasswordData",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        },
+        {
+          "id": "t1078_004_put_bucket_policy",
+          "pattern": "PutBucketPolicy",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1078_004_put_bucket_acl",
+          "pattern": "PutBucketAcl",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1078_004_auth_sg_ingress",
+          "pattern": "AuthorizeSecurityGroupIngress",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        },
+        {
+          "id": "t1078_004_add_app_role",
+          "pattern": "Add app role assignment",
+          "match": "substring",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 75
+        }
+      ]
+    },
+    {
+      "techniqueId": "T1578",
+      "name": "Modify Cloud Compute Infrastructure",
+      "tactics": [
+        {
+          "id": "TA0005",
+          "name": "Defense Evasion"
+        }
+      ],
+      "aliases": [
+        "runinstances",
+        "cloud compute modification"
+      ],
+      "keywords": [
+        {
+          "id": "t1578_run_instances",
+          "pattern": "RunInstances",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1578_create_image",
+          "pattern": "CreateImage",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1578_create_snapshot",
+          "pattern": "CreateSnapshot",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 70
+        },
+        {
+          "id": "t1578_modify_image_attr",
+          "pattern": "ModifyImageAttribute",
+          "match": "word",
+          "columns": [
+            "operation",
+            "command_line",
+            "text_evidence"
+          ],
+          "score": 80
+        }
+      ]
     }
   ],
   "behaviorRules": [
@@ -4736,9 +7035,18 @@
           ]
         },
         {
-          "headerAnyOf": ["dstport", "destinationport", "destport", "remoteport", "targetport"],
+          "headerAnyOf": [
+            "dstport",
+            "destinationport",
+            "destport",
+            "remoteport",
+            "targetport"
+          ],
           "op": "equals_any",
-          "values": ["445", "139"]
+          "values": [
+            "445",
+            "139"
+          ]
         }
       ]
     },
@@ -4749,7 +7057,12 @@
       "score": 90,
       "conditions": [
         {
-          "headerAnyOf": ["parentprocessname", "parentimage", "parentprocess", "parentname"],
+          "headerAnyOf": [
+            "parentprocessname",
+            "parentimage",
+            "parentprocess",
+            "parentname"
+          ],
           "op": "ends_with_any",
           "values": [
             "winword.exe",
@@ -4786,9 +7099,16 @@
       "score": 70,
       "conditions": [
         {
-          "headerAnyOf": ["sharename", "share"],
+          "headerAnyOf": [
+            "sharename",
+            "share"
+          ],
           "op": "ends_with_any",
-          "values": ["admin$", "c$", "ipc$"]
+          "values": [
+            "admin$",
+            "c$",
+            "ipc$"
+          ]
         }
       ]
     },
@@ -4801,7 +7121,9 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["lsass"]
+          "values": [
+            "lsass"
+          ]
         },
         {
           "role": "command_line",
@@ -4828,12 +7150,16 @@
         {
           "role": "file_name",
           "op": "contains_any",
-          "values": ["lsass"]
+          "values": [
+            "lsass"
+          ]
         },
         {
           "role": "file_name",
           "op": "ends_with_any",
-          "values": [".dmp"]
+          "values": [
+            ".dmp"
+          ]
         }
       ]
     },
@@ -4846,12 +7172,16 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["schtasks"]
+          "values": [
+            "schtasks"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["/create"]
+          "values": [
+            "/create"
+          ]
         },
         {
           "role": "command_line",
@@ -4875,12 +7205,19 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["powershell", "pwsh"]
+          "values": [
+            "powershell",
+            "pwsh"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["-enc", "encodedcommand", "frombase64string"]
+          "values": [
+            "-enc",
+            "encodedcommand",
+            "frombase64string"
+          ]
         },
         {
           "role": "command_line",
@@ -4905,12 +7242,19 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["certutil"]
+          "values": [
+            "certutil"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["urlcache", "http://", "https://", "-split"]
+          "values": [
+            "urlcache",
+            "http://",
+            "https://",
+            "-split"
+          ]
         }
       ]
     },
@@ -4923,12 +7267,20 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["bitsadmin", "start-bitstransfer"]
+          "values": [
+            "bitsadmin",
+            "start-bitstransfer"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["http://", "https://", "/transfer", "/addfile"]
+          "values": [
+            "http://",
+            "https://",
+            "/transfer",
+            "/addfile"
+          ]
         }
       ]
     },
@@ -4941,7 +7293,10 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["powershell", "pwsh"]
+          "values": [
+            "powershell",
+            "pwsh"
+          ]
         },
         {
           "role": "command_line",
@@ -4966,12 +7321,19 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["mshta"]
+          "values": [
+            "mshta"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["http://", "https://", "javascript:", "vbscript:"]
+          "values": [
+            "http://",
+            "https://",
+            "javascript:",
+            "vbscript:"
+          ]
         }
       ]
     },
@@ -4984,12 +7346,19 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["regsvr32"]
+          "values": [
+            "regsvr32"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["http://", "https://", "scrobj", "/i:"]
+          "values": [
+            "http://",
+            "https://",
+            "scrobj",
+            "/i:"
+          ]
         }
       ]
     },
@@ -5002,7 +7371,9 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["rundll32"]
+          "values": [
+            "rundll32"
+          ]
         },
         {
           "role": "command_line",
@@ -5026,12 +7397,17 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["wmic"]
+          "values": [
+            "wmic"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["process call create", "/node:"]
+          "values": [
+            "process call create",
+            "/node:"
+          ]
         }
       ]
     },
@@ -5044,12 +7420,18 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["vssadmin", "wbadmin", "shadowcopy"]
+          "values": [
+            "vssadmin",
+            "wbadmin",
+            "shadowcopy"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["delete"]
+          "values": [
+            "delete"
+          ]
         }
       ]
     },
@@ -5062,12 +7444,17 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["bcdedit"]
+          "values": [
+            "bcdedit"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["recoveryenabled", "bootstatuspolicy"]
+          "values": [
+            "recoveryenabled",
+            "bootstatuspolicy"
+          ]
         }
       ]
     },
@@ -5080,12 +7467,21 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["wevtutil", "clear-eventlog"]
+          "values": [
+            "wevtutil",
+            "clear-eventlog"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["cl", "clear-log", "security", "system", "application"]
+          "values": [
+            "cl",
+            "clear-log",
+            "security",
+            "system",
+            "application"
+          ]
         }
       ]
     },
@@ -5098,12 +7494,17 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["mppreference"]
+          "values": [
+            "mppreference"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["disable", "exclusion"]
+          "values": [
+            "disable",
+            "exclusion"
+          ]
         }
       ]
     },
@@ -5116,17 +7517,25 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["netsh"]
+          "values": [
+            "netsh"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["advfirewall", "firewall"]
+          "values": [
+            "advfirewall",
+            "firewall"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["off", "disable"]
+          "values": [
+            "off",
+            "disable"
+          ]
         }
       ]
     },
@@ -5139,12 +7548,18 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["reg add", "set-itemproperty", "new-itemproperty"]
+          "values": [
+            "reg add",
+            "set-itemproperty",
+            "new-itemproperty"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["currentversion\\run"]
+          "values": [
+            "currentversion\\run"
+          ]
         }
       ]
     },
@@ -5157,12 +7572,20 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["reg save", "reg export", "reg.exe save"]
+          "values": [
+            "reg save",
+            "reg export",
+            "reg.exe save"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["hklm\\sam", "hklm\\security", "hklm\\system"]
+          "values": [
+            "hklm\\sam",
+            "hklm\\security",
+            "hklm\\system"
+          ]
         }
       ]
     },
@@ -5175,12 +7598,20 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["ntds"]
+          "values": [
+            "ntds"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["ntdsutil", "ifm", "esentutl", "vssadmin", "copy"]
+          "values": [
+            "ntdsutil",
+            "ifm",
+            "esentutl",
+            "vssadmin",
+            "copy"
+          ]
         }
       ]
     },
@@ -5193,12 +7624,20 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["net use", "net.exe use", "new-smbmapping"]
+          "values": [
+            "net use",
+            "net.exe use",
+            "new-smbmapping"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["c$", "admin$", "ipc$"]
+          "values": [
+            "c$",
+            "admin$",
+            "ipc$"
+          ]
         }
       ]
     },
@@ -5231,7 +7670,13 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["plink", "ngrok", "chisel", "frpc", "socat"]
+          "values": [
+            "plink",
+            "ngrok",
+            "chisel",
+            "frpc",
+            "socat"
+          ]
         }
       ]
     },
@@ -5244,12 +7689,19 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["rclone"]
+          "values": [
+            "rclone"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["copy", "sync", "move", "config"]
+          "values": [
+            "copy",
+            "sync",
+            "move",
+            "config"
+          ]
         }
       ]
     },
@@ -5262,12 +7714,19 @@
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["7z", "winrar", "rar.exe"]
+          "values": [
+            "7z",
+            "winrar",
+            "rar.exe"
+          ]
         },
         {
           "role": "command_line",
           "op": "contains_any",
-          "values": ["-hp", "-p"]
+          "values": [
+            "-hp",
+            "-p"
+          ]
         }
       ]
     },

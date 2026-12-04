@@ -382,26 +382,87 @@ pub fn active_evidence_columns(conn: &Connection) -> Result<Vec<String>> {
         let mut columns = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        columns.sort();
-        columns.dedup();
         if !columns.is_empty() {
-            return Ok(columns);
+            let existing = rows_table_columns(conn)?;
+            {
+                for canonical in CANONICAL_EVIDENCE_COLUMNS {
+                    if existing.iter().any(|(name, _)| name == canonical) {
+                        columns.push(canonical.to_string());
+                    }
+                }
+                columns.sort();
+                columns.dedup();
+                return Ok(columns);
+            }
         }
     }
     fallback_evidence_columns(conn)
 }
 
-fn fallback_evidence_columns(conn: &Connection) -> Result<Vec<String>> {
+/// Canonical full-line / normalized columns produced by universal and syslog-style imports.
+/// They carry the complete raw event text, so they are always scanned when present even if no
+/// data-mapping role points at them (otherwise Linux/cloud lines with unmapped headers are missed).
+pub const CANONICAL_EVIDENCE_COLUMNS: [&str; 6] = [
+    "raw_evidence",
+    "message",
+    "raw_line",
+    "command",
+    "norm_process",
+    "norm_host",
+];
+const MAX_FALLBACK_EVIDENCE_COLUMNS: usize = 64;
+
+fn rows_table_columns(conn: &Connection) -> Result<Vec<(String, String)>> {
     if !table_exists(conn, "rows")? {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare("PRAGMA table_info(rows)")?;
-    let mut columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
+    let columns = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?
         .filter_map(|r| r.ok())
-        .filter(|col| col != "row_num")
-        .take(15)
-        .collect::<Vec<String>>();
+        .collect::<Vec<(String, String)>>();
+    // The scanner validates evidence columns against `_meta`; never offer a physical column
+    // that the import metadata does not describe.
+    if table_exists(conn, "_meta")? {
+        let known: BTreeSet<String> = crate::db::load_columns(conn)?
+            .into_iter()
+            .map(|column| column.sql_name)
+            .collect();
+        return Ok(columns
+            .into_iter()
+            .filter(|(name, _)| known.contains(name))
+            .collect());
+    }
+    Ok(columns)
+}
+
+fn fallback_evidence_columns(conn: &Connection) -> Result<Vec<String>> {
+    let existing = rows_table_columns(conn)?;
+    if existing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut columns: Vec<String> = CANONICAL_EVIDENCE_COLUMNS
+        .iter()
+        .filter(|canonical| existing.iter().any(|(name, _)| name == *canonical))
+        .map(|canonical| canonical.to_string())
+        .collect();
+    for (name, declared_type) in &existing {
+        if columns.len() >= MAX_FALLBACK_EVIDENCE_COLUMNS {
+            break;
+        }
+        if name == "row_num" || columns.contains(name) {
+            continue;
+        }
+        let declared = declared_type.to_ascii_uppercase();
+        if declared.is_empty() || declared.contains("TEXT") || declared.contains("CHAR") {
+            columns.push(name.clone());
+        }
+    }
     columns.sort();
     columns.dedup();
     Ok(columns)

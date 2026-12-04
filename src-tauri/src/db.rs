@@ -135,7 +135,7 @@ fn cache_key(path: &Path, sheet: &str) -> Result<String> {
         .unwrap_or(0);
 
     let mut hasher = DefaultHasher::new();
-    "cache-v2".hash(&mut hasher);
+    "cache-v3".hash(&mut hasher);
     canonical.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     modified_nanos.hash(&mut hasher);
@@ -807,6 +807,7 @@ pub fn create_intel_schema(conn: &Connection) -> rusqlite::Result<()> {
             chain_id INTEGER NOT NULL,
             host TEXT,
             user TEXT,
+            platform TEXT,
             start_epoch_ms INTEGER,
             end_epoch_ms INTEGER,
             first_row INTEGER NOT NULL,

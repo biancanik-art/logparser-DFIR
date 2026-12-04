@@ -236,6 +236,20 @@
                   <button type="button" class="btn-time-preset" id="hunting-preset-24h">Last 24 Hours</button>
                   <button type="button" class="btn-time-preset" id="hunting-preset-clear">Clear Window</button>
                 </div>
+                <div class="hunting-filter-toggles" style="display:flex; flex-wrap:wrap; gap:12px; margin-top:8px; font-size:11.5px; color:var(--text-muted);">
+                  <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;" title="Exclude repetitive daemon heartbeats (supervisord, systemd sessions, cron, aws s3 cp progress) while always keeping sshd, sudo, su, useradd, salt, sentinelctl, and errors">
+                    <input type="checkbox" id="hunting-hide-noise-chk" checked />
+                    <span>Hide benign daemon noise</span>
+                  </label>
+                  <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;" title="Include AccessTime/atime-only hits on FileSystemEnumeration / MFT tables">
+                    <input type="checkbox" id="hunting-include-atime-chk" />
+                    <span>Include AccessTime (FSE)</span>
+                  </label>
+                  <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;" title="Restrict FileSystemEnumeration rows to high-risk persistence/staging paths (/etc, /tmp, /var/tmp, /dev/shm, /root, .ssh, /opt, salt, cron, AppData, ProgramData)">
+                    <input type="checkbox" id="hunting-fse-high-risk-chk" />
+                    <span>High-risk paths only (FSE)</span>
+                  </label>
+                </div>
                 <div id="hunting-time-span-note" class="hunting-span-note">Evidence timeframe: <span id="hunting-time-span-text">—</span></div>
               </div>
 
@@ -272,6 +286,12 @@
             <!-- Action Bar for Findings -->
             <div id="hunting-actions-bar" class="hidden" style="display:flex; gap:8px; align-items:center; margin-top:12px; padding:10px 14px; background:var(--panel-subtle); border:1px solid var(--border); border-radius:6px; flex-wrap:wrap;">
               <span id="hunting-findings-title" style="font-weight:600; font-size:13px; margin-right:auto;">Master Timeline Ready</span>
+              <select id="hunting-platform-filter" class="btn btn-small" style="min-width:120px;" aria-label="Filter Master Timeline by Platform" title="Filter Master Timeline events by platform">
+                <option value="">All Platforms</option>
+              </select>
+              <select id="hunting-host-filter" class="btn btn-small" style="min-width:130px;" aria-label="Filter Master Timeline by Host" title="Filter Master Timeline events by IR machine / host">
+                <option value="">All Hosts</option>
+              </select>
               <button id="batch-view-all-unified-btn" class="btn btn-primary btn-small" type="button">📋 View in Grid</button>
               <button id="hunting-export-timeline-btn" class="btn btn-small" type="button" disabled title="Export only the events matching your searched IOCs and timeframe (.xlsx)">🎯 Export Hunted Timeline (.xlsx)</button>
               <button id="hunting-export-iocs-btn" class="btn btn-small" type="button" disabled title="Export searched indicators summary, hit counts, and participating files (.xlsx)">📋 Export Searched IOCs (.xlsx)</button>

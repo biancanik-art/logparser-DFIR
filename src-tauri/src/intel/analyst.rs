@@ -120,6 +120,10 @@ pub struct CorrelatedTimelineEvent {
     pub mitre_tags: Vec<String>,
     #[serde(default, alias = "rawFields", alias = "raw_fields")]
     pub raw_fields: HashMap<String, String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default, alias = "logSource", alias = "log_source")]
+    pub log_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1885,7 +1889,32 @@ fn build_hunt_section(
 
 pub const MAX_IPC_TIMELINE_EVENTS: usize = 25_000;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineFilterOptions {
+    #[serde(default)]
+    pub include_access_time: bool,
+    #[serde(default)]
+    pub fse_high_risk_only: bool,
+    #[serde(default = "default_true")]
+    pub hide_benign_noise: bool,
+}
+
+impl Default for TimelineFilterOptions {
+    fn default() -> Self {
+        Self {
+            include_access_time: false,
+            fse_high_risk_only: false,
+            hide_benign_noise: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowedTimelineBatch {
     pub events: Vec<CorrelatedTimelineEvent>,
@@ -1893,6 +1922,8 @@ pub struct WindowedTimelineBatch {
     pub truncated: bool,
     pub max_events: usize,
     pub scanned_files: usize,
+    #[serde(default)]
+    pub hidden_noise_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1966,16 +1997,103 @@ fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
         || lower.contains("first_seen")
 }
 
+fn is_access_timestamp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("access") || lower == "atime" || lower.ends_with("_atime")
+}
+
+fn is_fse_table(columns: &[ColumnMeta]) -> bool {
+    let mut has_access = false;
+    let mut has_mod_change_create = false;
+    for col in columns {
+        let lower = col.original_name.to_ascii_lowercase();
+        if is_access_timestamp_name(&lower) {
+            has_access = true;
+        } else if lower.contains("modif")
+            || lower.contains("change")
+            || lower.contains("creat")
+            || lower.contains("birth")
+            || lower == "mtime"
+            || lower == "ctime"
+            || lower.ends_with("_mtime")
+            || lower.ends_with("_ctime")
+        {
+            has_mod_change_create = true;
+        }
+    }
+    has_access && has_mod_change_create
+}
+
+fn is_high_risk_fse_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    const HIGH_RISK_SUBSTRINGS: &[&str] = &[
+        "/etc/",
+        "/tmp/",
+        "/var/tmp/",
+        "/dev/shm/",
+        "/root/",
+        "/.ssh/",
+        "/opt/",
+        "/var/cache/salt",
+        "/var/spool/cron",
+        "/etc/cron",
+        "/usr/local/bin",
+        "/lib/systemd/system",
+        "/etc/systemd/",
+        "\\windows\\temp\\",
+        "\\appdata\\",
+        "\\programdata\\",
+        "\\windows\\system32\\tasks\\",
+        "\\startup\\",
+    ];
+    HIGH_RISK_SUBSTRINGS.iter().any(|p| lower.contains(p))
+}
+
+fn fse_path_columns(columns: &[ColumnMeta]) -> Vec<String> {
+    columns
+        .iter()
+        .filter(|col| {
+            let lower = col.original_name.to_ascii_lowercase();
+            lower.contains("path")
+                || lower.contains("filename")
+                || lower == "name"
+                || lower == "file"
+                || col.sql_name == "raw_evidence"
+        })
+        .map(|col| col.sql_name.clone())
+        .collect()
+}
+
 fn candidate_timestamp_columns(conn: &Connection, columns: &[ColumnMeta]) -> Vec<String> {
+    candidate_timestamp_columns_with_options(conn, columns, true)
+}
+
+fn candidate_timestamp_columns_with_options(
+    conn: &Connection,
+    columns: &[ColumnMeta],
+    include_access_time: bool,
+) -> Vec<String> {
+    let fse = is_fse_table(columns);
+    let exclude_access = fse && !include_access_time;
     let mut ts_cols: Vec<String> = Vec::new();
     if let Ok(roles) = load_active_roles(conn) {
         for (role, sql_name) in roles {
             if role == "timestamp" && !ts_cols.contains(&sql_name) {
-                ts_cols.push(sql_name);
+                let orig = columns
+                    .iter()
+                    .find(|c| c.sql_name == sql_name)
+                    .map(|c| c.original_name.as_str())
+                    .unwrap_or(sql_name.as_str());
+                if !(exclude_access && is_access_timestamp_name(orig)) {
+                    ts_cols.push(sql_name);
+                }
             }
         }
     }
     for col in columns {
+        if exclude_access && is_access_timestamp_name(&col.original_name) {
+            continue;
+        }
         if is_candidate_timestamp_column(col) && !ts_cols.contains(&col.sql_name) {
             ts_cols.push(col.sql_name.clone());
         }
@@ -2000,43 +2118,175 @@ fn find_matching_timeline_rows_bounded(
     to_epoch_ms: Option<i64>,
     max_events: Option<usize>,
 ) -> Result<(Vec<i64>, Option<usize>)> {
+    find_matching_timeline_rows_bounded_with_options(
+        conn,
+        keywords,
+        columns,
+        from_epoch_ms,
+        to_epoch_ms,
+        max_events,
+        &TimelineFilterOptions::default(),
+    )
+}
+
+fn count_hidden_noise_rows(
+    conn: &Connection,
+    columns: &[ColumnMeta],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+) -> usize {
+    if !columns.iter().any(|c| c.sql_name == "norm_noise") {
+        return 0;
+    }
     let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
+    if has_window && row_time_available(conn).unwrap_or(false) {
+        conn.query_row(
+            "SELECT COUNT(*) FROM rows r
+             JOIN _row_time rt ON rt.row_num = r.row_num
+             WHERE COALESCE(r.norm_noise, '') <> ''
+               AND (?1 IS NULL OR rt.epoch_ms >= ?1)
+               AND (?2 IS NULL OR rt.epoch_ms <= ?2)",
+            rusqlite::params![from_epoch_ms, to_epoch_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*) FROM rows WHERE COALESCE(norm_noise, '') <> ''",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+}
+
+fn row_matches_fse_high_risk(
+    conn: &Connection,
+    row_num: i64,
+    path_cols: &[String],
+) -> bool {
+    if path_cols.is_empty() {
+        return true;
+    }
+    let exprs: Vec<String> = path_cols
+        .iter()
+        .map(|c| db::quote_ident(c))
+        .collect();
+    let sql = format!("SELECT {} FROM rows WHERE row_num = ?1", exprs.join(", "));
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return true;
+    };
+    let Ok(matched) = stmt.query_row([row_num], |r| {
+        for idx in 0..path_cols.len() {
+            if let Ok(Some(val)) = r.get::<_, Option<String>>(idx) {
+                if is_high_risk_fse_path(&val) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }) else {
+        return true;
+    };
+    matched
+}
+
+fn find_matching_timeline_rows_bounded_with_options(
+    conn: &Connection,
+    keywords: &[String],
+    columns: &[ColumnMeta],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+    opts: &TimelineFilterOptions,
+) -> Result<(Vec<i64>, Option<usize>)> {
+    let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
+    let has_norm_noise = columns.iter().any(|c| c.sql_name == "norm_noise");
+    let exclude_noise = opts.hide_benign_noise && has_norm_noise;
+    let is_fse = is_fse_table(columns);
+    let filter_high_risk = opts.fse_high_risk_only && is_fse;
+    let path_cols = if filter_high_risk {
+        fse_path_columns(columns)
+    } else {
+        Vec::new()
+    };
+
     if keywords.is_empty() {
         let has_time = row_time_available(conn)?;
         let multi_ts_cols = if has_window {
-            candidate_timestamp_columns(conn, columns)
+            candidate_timestamp_columns_with_options(conn, columns, opts.include_access_time)
         } else {
             Vec::new()
         };
 
         // Fast path: single normalized timestamp column uses idx_row_time_epoch directly.
-        if has_window && has_time && multi_ts_cols.len() <= 1 {
-            let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM _row_time
-                 WHERE (?1 IS NULL OR epoch_ms >= ?1)
-                   AND (?2 IS NULL OR epoch_ms <= ?2)",
-                rusqlite::params![from_epoch_ms, to_epoch_ms],
-                |r| r.get(0),
-            )?;
+        if has_window && has_time && multi_ts_cols.len() <= 1 && !is_fse && !filter_high_risk {
+            let noise_clause = if exclude_noise {
+                " AND COALESCE(r.norm_noise, '') = ''"
+            } else {
+                ""
+            };
+            let total: i64 = if exclude_noise {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM _row_time rt
+                     JOIN rows r ON r.row_num = rt.row_num
+                     WHERE (?1 IS NULL OR rt.epoch_ms >= ?1)
+                       AND (?2 IS NULL OR rt.epoch_ms <= ?2)
+                       AND COALESCE(r.norm_noise, '') = ''",
+                    rusqlite::params![from_epoch_ms, to_epoch_ms],
+                    |r| r.get(0),
+                )?
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM _row_time
+                     WHERE (?1 IS NULL OR epoch_ms >= ?1)
+                       AND (?2 IS NULL OR epoch_ms <= ?2)",
+                    rusqlite::params![from_epoch_ms, to_epoch_ms],
+                    |r| r.get(0),
+                )?
+            };
             let rows: Vec<i64> = if let Some(cap) = max_events {
-                let mut stmt = conn.prepare(
+                let sql = if exclude_noise {
+                    format!(
+                        "SELECT rt.row_num FROM _row_time rt
+                         JOIN rows r ON r.row_num = rt.row_num
+                         WHERE (?1 IS NULL OR rt.epoch_ms >= ?1)
+                           AND (?2 IS NULL OR rt.epoch_ms <= ?2){noise_clause}
+                         ORDER BY rt.epoch_ms ASC, rt.row_num ASC
+                         LIMIT ?3"
+                    )
+                } else {
                     "SELECT row_num FROM _row_time
                      WHERE (?1 IS NULL OR epoch_ms >= ?1)
                        AND (?2 IS NULL OR epoch_ms <= ?2)
                      ORDER BY epoch_ms ASC, row_num ASC
-                     LIMIT ?3",
-                )?;
+                     LIMIT ?3"
+                        .to_string()
+                };
+                let mut stmt = conn.prepare(&sql)?;
                 let res = stmt
                     .query_map(rusqlite::params![from_epoch_ms, to_epoch_ms, cap as i64], |r| r.get(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 res
             } else {
-                let mut stmt = conn.prepare(
+                let sql = if exclude_noise {
+                    format!(
+                        "SELECT rt.row_num FROM _row_time rt
+                         JOIN rows r ON r.row_num = rt.row_num
+                         WHERE (?1 IS NULL OR rt.epoch_ms >= ?1)
+                           AND (?2 IS NULL OR rt.epoch_ms <= ?2){noise_clause}
+                         ORDER BY rt.epoch_ms ASC, rt.row_num ASC"
+                    )
+                } else {
                     "SELECT row_num FROM _row_time
                      WHERE (?1 IS NULL OR epoch_ms >= ?1)
                        AND (?2 IS NULL OR epoch_ms <= ?2)
-                     ORDER BY epoch_ms ASC, row_num ASC",
-                )?;
+                     ORDER BY epoch_ms ASC, row_num ASC"
+                        .to_string()
+                };
+                let mut stmt = conn.prepare(&sql)?;
                 let res = stmt
                     .query_map(rusqlite::params![from_epoch_ms, to_epoch_ms], |r| r.get(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2045,36 +2295,77 @@ fn find_matching_timeline_rows_bounded(
             return Ok((rows, Some(total.max(0) as usize)));
         }
 
-        // Multi-timestamp path (e.g., MFT MACB CSVs with Created0x10 / LastModified0x10 /
-        // LastAccess0x10 / LastRecordChange0x10) or unnormalized tables: a row matches if ANY
-        // timestamp column falls within [from_epoch_ms, to_epoch_ms].
+        // Multi-timestamp path (e.g., MFT MACB / FileSystemEnumeration) or unnormalized tables.
+        // For FSE tables, default (`include_access_time = false`) checks ONLY Modification/Change/Created
+        // columns and ignores AccessTime-only hits.
         if has_window && !multi_ts_cols.is_empty() {
             let mut select_sql = String::new();
             for c in &multi_ts_cols {
                 select_sql.push_str(&format!(", r.{}", db::quote_ident(c)));
             }
-            let sql = if has_time {
+            for pc in &path_cols {
+                if !multi_ts_cols.contains(pc) {
+                    select_sql.push_str(&format!(", r.{}", db::quote_ident(pc)));
+                }
+            }
+            let noise_where = if exclude_noise {
+                " WHERE COALESCE(r.norm_noise, '') = ''"
+            } else {
+                ""
+            };
+            let check_rt_directly = has_time && !(is_fse && !opts.include_access_time);
+            let sql = if check_rt_directly {
                 format!(
                     "SELECT r.row_num, rt.epoch_ms {select_sql}
                      FROM rows r
                      LEFT JOIN _row_time rt ON rt.row_num = r.row_num
+                     {noise_where}
                      ORDER BY r.row_num ASC"
                 )
             } else {
                 format!(
                     "SELECT r.row_num, NULL {select_sql}
                      FROM rows r
+                     {noise_where}
                      ORDER BY r.row_num ASC"
                 )
             };
+
+            let mut path_col_indices: Vec<usize> = Vec::new();
+            let mut extra_cols: Vec<String> = Vec::new();
+            for pc in &path_cols {
+                if let Some(pos) = multi_ts_cols.iter().position(|c| c == pc) {
+                    path_col_indices.push(2 + pos);
+                } else {
+                    let pos = multi_ts_cols.len() + extra_cols.len();
+                    extra_cols.push(pc.clone());
+                    path_col_indices.push(2 + pos);
+                }
+            }
 
             let mut matched_rows: Vec<(i64, i64)> = Vec::new();
             let mut stmt = conn.prepare(&sql)?;
             let mut rows_iter = stmt.query([])?;
             while let Some(r) = rows_iter.next()? {
+                if filter_high_risk && !path_col_indices.is_empty() {
+                    let mut hr_match = false;
+                    for &p_idx in &path_col_indices {
+                        if let Ok(Some(val)) = r.get::<_, Option<String>>(p_idx) {
+                            if is_high_risk_fse_path(&val) {
+                                hr_match = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !hr_match {
+                        continue;
+                    }
+                }
                 let row_num: i64 = r.get(0)?;
                 let rt_epoch: Option<i64> = r.get(1).ok().flatten();
-                let mut matched_epoch: Option<i64> = if epoch_matches_window(rt_epoch, from_epoch_ms, to_epoch_ms) {
+                let mut matched_epoch: Option<i64> = if check_rt_directly
+                    && epoch_matches_window(rt_epoch, from_epoch_ms, to_epoch_ms)
+                {
                     rt_epoch
                 } else {
                     None
@@ -2110,7 +2401,7 @@ fn find_matching_timeline_rows_bounded(
             return Ok((row_ids, Some(total)));
         }
 
-        if !has_window {
+        if !has_window && !filter_high_risk && !exclude_noise {
             if let Some(cap) = max_events {
                 let total: i64 = conn.query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0))?;
                 let rows: Vec<i64> = if has_time {
@@ -2138,10 +2429,18 @@ fn find_matching_timeline_rows_bounded(
 
         // Query rows directly so chronological timeline events are never silently
         // restricted by prior threat scans or persisted _intel_match tables.
-        let mut stmt = conn.prepare("SELECT row_num FROM rows ORDER BY row_num ASC")?;
-        let rows: Vec<i64> = stmt
+        let noise_where = if exclude_noise {
+            " WHERE COALESCE(norm_noise, '') = ''"
+        } else {
+            ""
+        };
+        let mut stmt = conn.prepare(&format!("SELECT row_num FROM rows{noise_where} ORDER BY row_num ASC"))?;
+        let mut rows: Vec<i64> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if filter_high_risk {
+            rows.retain(|rn| row_matches_fse_high_risk(conn, *rn, &path_cols));
+        }
         return Ok((rows, None));
     }
 
@@ -2196,7 +2495,21 @@ fn find_matching_timeline_rows_bounded(
         }
     }
 
-    Ok((row_set.into_iter().collect(), None))
+    let mut filtered_rows: Vec<i64> = row_set.into_iter().collect();
+    if exclude_noise {
+        filtered_rows.retain(|rn| {
+            conn.query_row(
+                "SELECT COALESCE(norm_noise, '') = '' FROM rows WHERE row_num = ?1",
+                [rn],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true)
+        });
+    }
+    if filter_high_risk {
+        filtered_rows.retain(|rn| row_matches_fse_high_risk(conn, *rn, &path_cols));
+    }
+    Ok((filtered_rows, None))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2958,18 +3271,43 @@ pub fn extract_correlated_events_for_rows_windowed(
     to_epoch_ms: Option<i64>,
     max_events: Option<usize>,
 ) -> (Vec<CorrelatedTimelineEvent>, usize) {
+    extract_correlated_events_for_rows_windowed_with_options(
+        conn,
+        columns,
+        row_ids,
+        file_name,
+        file_path,
+        from_epoch_ms,
+        to_epoch_ms,
+        max_events,
+        &TimelineFilterOptions::default(),
+    )
+}
+
+pub fn extract_correlated_events_for_rows_windowed_with_options(
+    conn: &rusqlite::Connection,
+    columns: &[db::ColumnMeta],
+    row_ids: &[i64],
+    file_name: &str,
+    file_path: &str,
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+    opts: &TimelineFilterOptions,
+) -> (Vec<CorrelatedTimelineEvent>, usize) {
     if row_ids.is_empty() {
         return (Vec::new(), 0);
     }
 
     let has_time = row_time_available(conn).unwrap_or(false);
     let has_window = from_epoch_ms.is_some() || to_epoch_ms.is_some();
+    let is_fse = is_fse_table(columns);
     let multi_ts_cols = if has_window {
-        candidate_timestamp_columns(conn, columns)
+        candidate_timestamp_columns_with_options(conn, columns, opts.include_access_time)
     } else {
         Vec::new()
     };
-    let use_single_row_time_sql = has_time && multi_ts_cols.len() <= 1;
+    let use_single_row_time_sql = has_time && multi_ts_cols.len() <= 1 && !(is_fse && !opts.include_access_time);
     let roles = load_active_roles(conn).unwrap_or_default();
     let role_map: HashMap<String, String> = roles.into_iter().collect();
     let resolved = resolve_timeline_columns(columns, &role_map);
@@ -3269,6 +3607,14 @@ pub fn extract_correlated_events_for_rows_windowed(
                 }
 
                 let tags = intel_map.get(&row_num).cloned().unwrap_or_default();
+                let platform = raw_fields
+                    .get("norm_platform")
+                    .or_else(|| raw_fields.get("platform"))
+                    .cloned();
+                let log_source = raw_fields
+                    .get("norm_log_source")
+                    .or_else(|| raw_fields.get("log_source"))
+                    .cloned();
                 events.push(CorrelatedTimelineEvent {
                     row_num,
                     file_name: file_name.to_string(),
@@ -3281,6 +3627,8 @@ pub fn extract_correlated_events_for_rows_windowed(
                     details,
                     mitre_tags: tags,
                     raw_fields,
+                    platform,
+                    log_source,
                 });
             }
         }
@@ -3314,9 +3662,28 @@ pub fn collect_events_across_files_windowed(
     to_epoch_ms: Option<i64>,
     max_events: Option<usize>,
 ) -> WindowedTimelineBatch {
+    collect_events_across_files_windowed_with_options(
+        targets,
+        keywords,
+        from_epoch_ms,
+        to_epoch_ms,
+        max_events,
+        &TimelineFilterOptions::default(),
+    )
+}
+
+pub fn collect_events_across_files_windowed_with_options(
+    targets: &[FileTarget],
+    keywords: &[String],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+    opts: &TimelineFilterOptions,
+) -> WindowedTimelineBatch {
     let mut all_events: Vec<CorrelatedTimelineEvent> = Vec::new();
     let mut total_matched: usize = 0;
     let mut scanned_count = 0;
+    let mut hidden_noise_count: usize = 0;
 
     for target in targets {
         let file_name = std::path::Path::new(&target.path)
@@ -3347,13 +3714,18 @@ pub fn collect_events_across_files_windowed(
             let _ = time::normalize_timestamp_column_with_options(&mut conn, &columns, Some("UTC"), Some("month_first"));
         }
 
-        let (row_ids, precomputed_total) = match find_matching_timeline_rows_bounded(
+        if opts.hide_benign_noise {
+            hidden_noise_count += count_hidden_noise_rows(&conn, &columns, from_epoch_ms, to_epoch_ms);
+        }
+
+        let (row_ids, precomputed_total) = match find_matching_timeline_rows_bounded_with_options(
             &conn,
             keywords,
             &columns,
             from_epoch_ms,
             to_epoch_ms,
             max_events,
+            opts,
         ) {
             Ok(res) => res,
             Err(_) => continue,
@@ -3383,7 +3755,7 @@ pub fn collect_events_across_files_windowed(
             to_epoch_ms
         };
 
-        let (events, extracted_total) = extract_correlated_events_for_rows_windowed(
+        let (events, extracted_total) = extract_correlated_events_for_rows_windowed_with_options(
             &conn,
             &columns,
             &row_ids,
@@ -3392,6 +3764,7 @@ pub fn collect_events_across_files_windowed(
             from_epoch_ms,
             cutoff_extract_to,
             max_events,
+            opts,
         );
         let file_total = precomputed_total.unwrap_or(extracted_total).max(events.len());
         total_matched += file_total;
@@ -3422,6 +3795,7 @@ pub fn collect_events_across_files_windowed(
         truncated,
         max_events: effective_cap,
         scanned_files: scanned_count,
+        hidden_noise_count,
     }
 }
 
@@ -3548,17 +3922,36 @@ pub fn extract_unified_events_for_indicators_windowed(
     to_epoch_ms: Option<i64>,
     max_events: Option<usize>,
 ) -> WindowedTimelineBatch {
+    extract_unified_events_for_indicators_windowed_with_options(
+        targets,
+        indicators,
+        from_epoch_ms,
+        to_epoch_ms,
+        max_events,
+        &TimelineFilterOptions::default(),
+    )
+}
+
+pub fn extract_unified_events_for_indicators_windowed_with_options(
+    targets: &[FileTarget],
+    indicators: &[String],
+    from_epoch_ms: Option<i64>,
+    to_epoch_ms: Option<i64>,
+    max_events: Option<usize>,
+    opts: &TimelineFilterOptions,
+) -> WindowedTimelineBatch {
     let clean_indicators: Vec<String> = indicators
         .iter()
         .map(|i| i.trim().to_string())
         .filter(|i| !i.is_empty())
         .collect();
-    collect_events_across_files_windowed(
+    collect_events_across_files_windowed_with_options(
         targets,
         &clean_indicators,
         from_epoch_ms,
         to_epoch_ms,
         max_events,
+        opts,
     )
 }
 
@@ -4092,6 +4485,8 @@ pub fn multi_file_hunt(
             details: e.details.clone(),
             mitre_tags: e.mitre_tags.clone(),
             raw_fields: e.raw_fields.clone(),
+            platform: e.platform.clone(),
+            log_source: e.log_source.clone(),
         })
         .collect();
 
@@ -4913,6 +5308,7 @@ mod tests {
             .unwrap();
         }
 
+        // Default (`include_access_time = false`) excludes AccessTime-only row 2 and returns [1, 4].
         let (ids, total) = find_matching_timeline_rows_bounded(
             &conn,
             &[],
@@ -4922,24 +5318,79 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(total, Some(3));
-        assert_eq!(ids, vec![1, 2, 4], "must find Modified, Accessed, and LastRecordChange hits on 2026-11-26");
+        assert_eq!(total, Some(2));
+        assert_eq!(ids, vec![1, 4], "default must exclude AccessTime-only hit row 2");
 
-        let (events, extracted_total) = extract_correlated_events_for_rows_windowed(
+        // With `include_access_time = true`, row 2 is also matched ([1, 2, 4]).
+        let include_atime_opts = TimelineFilterOptions {
+            include_access_time: true,
+            ..Default::default()
+        };
+        let (ids_with_atime, total_with_atime) = find_matching_timeline_rows_bounded_with_options(
+            &conn,
+            &[],
+            &cols,
+            Some(nov26_start),
+            Some(nov26_end),
+            None,
+            &include_atime_opts,
+        )
+        .unwrap();
+        assert_eq!(total_with_atime, Some(3));
+        assert_eq!(ids_with_atime, vec![1, 2, 4], "include_access_time=true must include Modified, Accessed, and LastRecordChange hits");
+
+        let (events, extracted_total) = extract_correlated_events_for_rows_windowed_with_options(
             &conn,
             &cols,
-            &ids,
+            &ids_with_atime,
             "MFT.csv",
             "C:/cases/MFT.csv",
             Some(nov26_start),
             Some(nov26_end),
             None,
+            &include_atime_opts,
         );
         assert_eq!(extracted_total, 3);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].utc_text.as_deref(), Some("2026-11-26T14:22:00Z"));
         assert_eq!(events[1].utc_text.as_deref(), Some("2026-11-26T23:10:00Z"));
         assert_eq!(events[2].utc_text.as_deref(), Some("2026-11-26T23:55:00Z"));
+    }
+
+    #[test]
+    fn test_fse_high_risk_only_and_noise_suppression_filters() {
+        let conn = Connection::open_in_memory().unwrap();
+        let cols = vec![
+            ColumnMeta { sql_name: "lastmodified".into(), original_name: "ModificationTime".into(), col_index: 0, inferred_type: "timestamp".into() },
+            ColumnMeta { sql_name: "lastaccess".into(), original_name: "AccessTime".into(), col_index: 1, inferred_type: "timestamp".into() },
+            ColumnMeta { sql_name: "fullpath".into(), original_name: "FullPath".into(), col_index: 2, inferred_type: "text".into() },
+            ColumnMeta { sql_name: "norm_noise".into(), original_name: "norm_noise".into(), col_index: 3, inferred_type: "text".into() },
+        ];
+        db::create_schema(&conn, &cols).unwrap();
+        conn.execute(
+            "INSERT INTO rows (row_num, lastmodified, lastaccess, fullpath, norm_noise) VALUES
+             (1, '2026-11-30 12:00:00', '2026-11-30 12:00:00', '/usr/share/doc/readme.txt', NULL),
+             (2, '2026-11-30 12:05:00', '2026-11-30 12:05:00', '/var/cache/salt/minion/payload.sh', NULL),
+             (3, '2026-11-30 12:10:00', '2026-11-30 12:10:00', '/etc/cron.d/backdoor', 'heartbeat:cron')",
+            [],
+        ).unwrap();
+
+        let t0 = 1_795_996_800_000_i64; // 2026-11-30T00:00:00Z
+        let t1 = 1_796_083_199_999_i64; // 2026-11-30T23:59:59.999Z
+        let opts = TimelineFilterOptions {
+            include_access_time: false,
+            fse_high_risk_only: true,
+            hide_benign_noise: true,
+        };
+        let (ids, _) = find_matching_timeline_rows_bounded_with_options(&conn, &[], &cols, Some(t0), Some(t1), None, &opts).unwrap();
+        assert_eq!(ids, vec![2], "only high-risk non-noise row 2 should match");
+
+        let opts_with_noise = TimelineFilterOptions {
+            hide_benign_noise: false,
+            ..opts
+        };
+        let (ids2, _) = find_matching_timeline_rows_bounded_with_options(&conn, &[], &cols, Some(t0), Some(t1), None, &opts_with_noise).unwrap();
+        assert_eq!(ids2, vec![2, 3]);
     }
 
     #[test]

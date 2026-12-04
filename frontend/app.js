@@ -2504,6 +2504,8 @@
         ? r.mitre_tags
         : [],
       rawFields: r.rawFields || r.raw_fields || {},
+      platform: r.platform || null,
+      logSource: r.logSource || r.log_source || null,
     }));
 
     if (format === "xlsx") {
@@ -2521,8 +2523,10 @@
         });
         hideProgress();
         const sheetsList = (summary.sheetsWritten || []).join(", ");
+        const noteLine = summary.note ? `\n\n${summary.note}` : "";
+        const actualPath = summary.destPath || destPath;
         alert(
-          `Unified multi-sheet export complete!\n\nSuccessfully exported ${summary.totalEvents} event(s) across ${summary.sheetsWritten.length} sheet(s):\n[${sheetsList}]\n\nPreserved full raw columns for each file.\nDestination:\n${destPath}`
+          `Unified multi-sheet export complete!\n\nSuccessfully exported ${summary.totalEvents} event(s) across ${summary.sheetsWritten.length} sheet(s):\n[${sheetsList}]${noteLine}\n\nDestination:\n${actualPath}`
         );
       } catch (err) {
         hideProgress();
@@ -2759,21 +2763,70 @@
       const chainSection = document.createElement("div");
       const title = document.createElement("div");
       title.className = "intel-section-title";
-      title.innerHTML = `<span>⚡ Correlated Attack Chains <span class="sidebar-note">(${chains.length} detected multi-stage progression${chains.length === 1 ? "" : "s"})</span></span>`;
+      const chainTitleText = document.createElement("span");
+      const updateChainTitleCount = (visibleCount) => {
+        const countLabel = visibleCount === chains.length
+          ? `${chains.length} detected multi-stage progression${chains.length === 1 ? "" : "s"}`
+          : `${visibleCount} of ${chains.length} attack chains shown`;
+        chainTitleText.innerHTML = `⚡ Correlated Attack Chains <span class="sidebar-note">(${countLabel})</span>`;
+      };
+      updateChainTitleCount(chains.length);
+      title.appendChild(chainTitleText);
+
+      const distinctPlatforms = Array.from(
+        new Set(chains.map((c) => (c.platform || "").trim()).filter(Boolean))
+      ).sort();
+      const distinctHosts = Array.from(
+        new Set(chains.map((c) => (c.host || "").trim()).filter(Boolean))
+      ).sort();
+
+      const filterBar = document.createElement("div");
+      filterBar.style.cssText = "display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-left:auto;";
+      const platformSel = document.createElement("select");
+      platformSel.id = "intel-chain-platform-filter";
+      platformSel.className = "btn btn-small";
+      platformSel.setAttribute("aria-label", "Filter attack chains by platform");
+      platformSel.innerHTML = `<option value="">All Platforms</option>` +
+        distinctPlatforms.map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("");
+
+      const hostSel = document.createElement("select");
+      hostSel.id = "intel-chain-host-filter";
+      hostSel.className = "btn btn-small";
+      hostSel.setAttribute("aria-label", "Filter attack chains by host");
+      hostSel.innerHTML = `<option value="">All Hosts (${distinctHosts.length})</option>` +
+        distinctHosts.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`).join("");
+
+      filterBar.append(platformSel, hostSel);
+      title.style.display = "flex";
+      title.style.alignItems = "center";
+      title.style.gap = "8px";
+      title.style.flexWrap = "wrap";
+      title.appendChild(filterBar);
       chainSection.appendChild(title);
 
       const chainList = document.createElement("div");
       chainList.className = "intel-card-list";
+      chainList.id = "intel-chain-list";
 
+      const chainCardEntries = [];
       chains.forEach((chain, idx) => {
         const card = document.createElement("div");
         card.className = "intel-interactive-card";
+        card.dataset.platform = (chain.platform || "").trim();
+        card.dataset.host = (chain.host || "").trim();
 
         const left = document.createElement("div");
         left.className = "intel-card-left";
 
         const flow = document.createElement("div");
         flow.className = "intel-chain-flow";
+        if (chain.platform) {
+          const platBadge = document.createElement("span");
+          platBadge.className = "intel-tactic-badge";
+          platBadge.style.cssText = "background:var(--accent-soft); color:var(--accent); font-weight:600;";
+          platBadge.textContent = chain.platform;
+          flow.appendChild(platBadge);
+        }
         const tacticNames = chain.tacticNames || [];
         tacticNames.forEach((tName, tIdx) => {
           const badge = document.createElement("span");
@@ -2815,7 +2868,24 @@
           filterGridByIntel("chain", chain, `Attack Chain #${idx + 1}`);
         });
         chainList.appendChild(card);
+        chainCardEntries.push(card);
       });
+
+      const applyChainFilters = () => {
+        const pVal = platformSel.value;
+        const hVal = hostSel.value;
+        let visible = 0;
+        chainCardEntries.forEach((card) => {
+          const matchPlatform = !pVal || card.dataset.platform === pVal;
+          const matchHost = !hVal || card.dataset.host === hVal;
+          const show = matchPlatform && matchHost;
+          card.style.display = show ? "" : "none";
+          if (show) visible += 1;
+        });
+        updateChainTitleCount(visible);
+      };
+      platformSel.addEventListener("change", applyChainFilters);
+      hostSel.addEventListener("change", applyChainFilters);
 
       chainSection.appendChild(chainList);
       container.appendChild(chainSection);
@@ -7087,9 +7157,50 @@
       .filter((t) => t.length > 0 && !t.startsWith("#"));
   }
 
+  function getTimelineFilterOptions() {
+    return {
+      includeAccessTime: Boolean(document.getElementById("hunting-include-atime-chk")?.checked),
+      fseHighRiskOnly: Boolean(document.getElementById("hunting-fse-high-risk-chk")?.checked),
+      hideBenignNoise: document.getElementById("hunting-hide-noise-chk")?.checked ?? true,
+    };
+  }
+
+  function populateMasterTimelineMachineFilters(events) {
+    const platSel = document.getElementById("hunting-platform-filter");
+    const hostSel = document.getElementById("hunting-host-filter");
+    const list = Array.isArray(events) ? events : [];
+    if (platSel) {
+      const prev = platSel.value;
+      const platforms = Array.from(new Set(list.map((e) => (e.platform || "").trim()).filter(Boolean))).sort();
+      platSel.innerHTML = `<option value="">All Platforms</option>` +
+        platforms.map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("");
+      if (platforms.includes(prev)) platSel.value = prev;
+    }
+    if (hostSel) {
+      const prev = hostSel.value;
+      const hosts = Array.from(new Set(list.map((e) => (e.host || "").trim()).filter(Boolean))).sort();
+      hostSel.innerHTML = `<option value="">All Hosts (${hosts.length})</option>` +
+        hosts.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`).join("");
+      if (hosts.includes(prev)) hostSel.value = prev;
+    }
+  }
+
+  function getFilteredMasterTimelineEvents() {
+    const events = Array.isArray(latestMasterTimelineEvents) ? latestMasterTimelineEvents : [];
+    const pVal = document.getElementById("hunting-platform-filter")?.value || "";
+    const hVal = document.getElementById("hunting-host-filter")?.value || "";
+    if (!pVal && !hVal) return events;
+    return events.filter((e) => {
+      const matchPlat = !pVal || (e.platform || "").trim() === pVal;
+      const matchHost = !hVal || (e.host || "").trim() === hVal;
+      return matchPlat && matchHost;
+    });
+  }
+
   async function runCrossBatchSearch() {
     if (!crossBatchInput) return;
     const indicators = parseBatchIndicatorsFromText(crossBatchInput.value);
+    const filterOpts = getTimelineFilterOptions();
 
     const fromInput = document.getElementById("hunting-time-from");
     const toInput = document.getElementById("hunting-time-to");
@@ -7163,6 +7274,7 @@
       let totalMatchedCount = 0;
       let isTruncated = false;
       let maxEventsCap = 25000;
+      let hiddenNoiseCount = 0;
       if (matchedInds.length > 0 || indicators.length === 0) {
         showProgress("Correlating chronological timeline across files...", 0.6);
         let batchResp = null;
@@ -7172,6 +7284,9 @@
             indicators: matchedInds,
             fromEpochMs: fromEpoch,
             toEpochMs: toEpoch,
+            includeAccessTime: filterOpts.includeAccessTime,
+            fseHighRiskOnly: filterOpts.fseHighRiskOnly,
+            hideBenignNoise: filterOpts.hideBenignNoise,
           });
         } catch (_) {
           const legacyEvents = await invoke("get_unified_batch_events", {
@@ -7179,12 +7294,16 @@
             indicators: matchedInds,
             fromEpochMs: fromEpoch,
             toEpochMs: toEpoch,
+            includeAccessTime: filterOpts.includeAccessTime,
+            fseHighRiskOnly: filterOpts.fseHighRiskOnly,
+            hideBenignNoise: filterOpts.hideBenignNoise,
           });
           batchResp = {
             events: Array.isArray(legacyEvents) ? legacyEvents : [],
             totalMatched: Array.isArray(legacyEvents) ? legacyEvents.length : 0,
             truncated: false,
             maxEvents: 25000,
+            hiddenNoiseCount: 0,
           };
         }
         hideProgress();
@@ -7193,6 +7312,7 @@
         totalMatchedCount = Number(batchResp?.totalMatched ?? timelineEvents.length);
         isTruncated = Boolean(batchResp?.truncated);
         maxEventsCap = Number(batchResp?.maxEvents ?? 25000);
+        hiddenNoiseCount = Number(batchResp?.hiddenNoiseCount ?? 0);
       }
 
       // Defensive client-side boundary filter (in case a legacy/mock backend returned unfiltered rows)
@@ -7217,18 +7337,22 @@
         totalMatched: totalMatchedCount,
         truncated: isTruncated,
         maxEvents: maxEventsCap,
+        hiddenNoiseCount,
         indicators: matchedInds,
         fromEpochMs: fromEpoch,
         toEpochMs: toEpoch,
+        ...filterOpts,
       };
+      populateMasterTimelineMachineFilters(timelineEvents);
       updateHuntingTimeSpanText();
 
       // Update dedicated hunting action bar
       const huntingBar = document.getElementById("hunting-actions-bar");
       const huntingTitle = document.getElementById("hunting-findings-title");
+      const noiseNote = hiddenNoiseCount > 0 ? ` (${hiddenNoiseCount.toLocaleString()} benign noise rows hidden)` : "";
       const countSummary = isTruncated
-        ? `showing first ${timelineEvents.length.toLocaleString()} of ${totalMatchedCount.toLocaleString()} events (Excel export includes all ${totalMatchedCount.toLocaleString()})`
-        : `${timelineEvents.length.toLocaleString()} events`;
+        ? `showing first ${timelineEvents.length.toLocaleString()} of ${totalMatchedCount.toLocaleString()} events (export includes all ${totalMatchedCount.toLocaleString()})${noiseNote}`
+        : `${timelineEvents.length.toLocaleString()} events${noiseNote}`;
       if (huntingBar && huntingTitle) {
         huntingBar.classList.remove("hidden");
         huntingTitle.textContent =
@@ -7264,9 +7388,12 @@
     const totalHitCount = results.reduce((acc, r) => acc + (r.totalMatches || 0), 0);
 
     if (totalQueried === 0) {
+      const noiseSuffix = latestMasterTimelineMeta.hiddenNoiseCount > 0
+        ? ` Hid ${latestMasterTimelineMeta.hiddenNoiseCount.toLocaleString()} benign noise rows.`
+        : "";
       crossSearchStatus.textContent = latestMasterTimelineMeta.truncated
-        ? `Master Timeline Ready: showing first ${timelineEvents.length.toLocaleString()} of ${latestMasterTimelineMeta.totalMatched.toLocaleString()} correlated events across ${loadedFiles.length} open file(s) (Excel export writes all matching rows).`
-        : `Master Timeline Ready: ${timelineEvents.length.toLocaleString()} correlated events across ${loadedFiles.length} open file(s).`;
+        ? `Master Timeline Ready: showing first ${timelineEvents.length.toLocaleString()} of ${latestMasterTimelineMeta.totalMatched.toLocaleString()} correlated events across ${loadedFiles.length} open file(s) (export writes all matching rows).${noiseSuffix}`
+        : `Master Timeline Ready: ${timelineEvents.length.toLocaleString()} correlated events across ${loadedFiles.length} open file(s).${noiseSuffix}`;
       crossSearchStatus.classList.remove("hidden");
       if (timelineEvents.length === 0) {
         crossSearchResults.innerHTML = `<div class="correlation-empty-state">No events matched the selected time window across loaded files.</div>`;
@@ -7297,9 +7424,10 @@
       const viewAllUnifiedBtn = topBar.querySelector(".btn-batch-view-grid");
       if (viewAllUnifiedBtn) {
         viewAllUnifiedBtn.addEventListener("click", async () => {
-          if (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0) {
+          const filtered = getFilteredMasterTimelineEvents();
+          if (filtered && filtered.length > 0) {
             renderUnifiedCorrelatedGrid(
-              latestMasterTimelineEvents,
+              filtered,
               `Batch Multi-IOC Findings (${matchedInds.length} indicators)`
             );
             return;
@@ -7463,6 +7591,7 @@
           sheet: f.sheet || null,
           cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
         }));
+        const filterOpts = getTimelineFilterOptions();
         const summary = await invoke("export_unified_multisheet_xlsx", {
           files: fileTargets,
           events: null,
@@ -7470,11 +7599,16 @@
           indicators: latestMasterTimelineMeta.indicators || [],
           fromEpochMs: latestMasterTimelineMeta.fromEpochMs,
           toEpochMs: latestMasterTimelineMeta.toEpochMs,
+          includeAccessTime: filterOpts.includeAccessTime,
+          fseHighRiskOnly: filterOpts.fseHighRiskOnly,
+          hideBenignNoise: filterOpts.hideBenignNoise,
         });
         hideProgress();
         const sheetsList = (summary.sheetsWritten || []).join(", ");
+        const noteLine = summary.note ? `\n\n${summary.note}` : "";
+        const actualPath = summary.destPath || destPath;
         alert(
-          `Unified multi-sheet export complete!\n\nSuccessfully exported ${summary.totalEvents} event(s) across ${summary.sheetsWritten.length} sheet(s):\n[${sheetsList}]\n\nPreserved full raw columns for each file.\nDestination:\n${destPath}`
+          `Unified multi-sheet export complete!\n\nSuccessfully exported ${summary.totalEvents} event(s) across ${summary.sheetsWritten.length} sheet(s):\n[${sheetsList}]${noteLine}\n\nDestination:\n${actualPath}`
         );
       } catch (err) {
         hideProgress();
@@ -7485,7 +7619,7 @@
     }
     await exportUnifiedCorrelatedData(
       "xlsx",
-      latestMasterTimelineEvents,
+      getFilteredMasterTimelineEvents(),
       `hunted_forensic_timeline_${today}`
     );
   }
@@ -7572,15 +7706,21 @@
               ? r.mitre_tags
               : [],
             rawFields: r.rawFields || r.raw_fields || {},
+            platform: r.platform || null,
+            logSource: r.logSource || r.log_source || null,
           }))
         : null;
 
+      const filterOpts = getTimelineFilterOptions();
       const exportPayload = {
         destPath: savePath,
         analystName: "DFIR Examiner",
         files: fileTargets.length > 0 ? fileTargets : null,
         batchResults: (latestBatchResults && latestBatchResults.length > 0) ? latestBatchResults : null,
         events: timelineEventsToExport,
+        includeAccessTime: filterOpts.includeAccessTime,
+        fseHighRiskOnly: filterOpts.fseHighRiskOnly,
+        hideBenignNoise: filterOpts.hideBenignNoise,
       };
       if (useBackendStreamedTimeline) {
         exportPayload.indicators = latestMasterTimelineMeta.indicators || [];
@@ -7590,7 +7730,8 @@
 
       const res = await invoke("export_forensic_workbook", exportPayload);
       hideProgress();
-      alert(`Full Case Master Workbook Export Complete!\n\nExcel: ${res.xlsxPath}\nCSV Timeline: ${res.csvTimelinePath}\nTotal Records: ${res.totalExported}`);
+      const noteLine = res.note ? `\n\n${res.note}` : "";
+      alert(`Full Case Master Workbook Export Complete!\n\nExcel: ${res.xlsxPath}\nCSV Timeline: ${res.csvTimelinePath}\nTotal Records: ${res.totalExported}${noteLine}`);
     } catch (err) {
       hideProgress();
       alert(`Export failed: ${err}`);
@@ -10013,6 +10154,10 @@
     },
     setIntelScanSummaryResultForTest(val) {
       intelScanSummaryResult = val;
+    },
+    renderScanSummaryForTest(val) {
+      intelScanSummaryResult = val;
+      renderScanSummary(val);
     },
     returnToUnifiedCorrelatedGridForTest() {
       return returnToUnifiedCorrelatedGrid();
@@ -13459,7 +13604,7 @@ If the command is benign or standard administrative activity, state that clearly
           singleFileInlineFilters.clear();
           unifiedInlineFilters.clear();
           syncInlineFilterInputsWithState();
-          renderUnifiedCorrelatedGrid(latestMasterTimelineEvents, "Forensic Master Timeline");
+          renderUnifiedCorrelatedGrid(getFilteredMasterTimelineEvents(), "Forensic Master Timeline");
           switchTab("tab-grid");
         }
       });

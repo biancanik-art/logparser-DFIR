@@ -2429,6 +2429,129 @@ test("hunt time bounds and presets use true case bounds and parse UTC suffixes a
   );
 });
 
+test("Targeted Hunt options and Threat Enrichment platform/host filters work", async () => {
+  let lastWindowedArgs = null;
+  const app = bootApp({
+    commandHandlers: {
+      get_unified_batch_events_windowed: async (args) => {
+        lastWindowedArgs = args;
+        return {
+          events: [
+            {
+              fileName: "messages-20261201.xz",
+              path: "C:\\cases\\messages-20261201.xz",
+              rowNum: 1,
+              epochMs: Date.parse("2026-11-30T14:00:00Z"),
+              utcText: "2026-11-30T14:00:00Z",
+              host: "linux-web-01",
+              platform: "Linux",
+              logSource: "syslog",
+              rawFields: {},
+            },
+            {
+              fileName: "cloudtrail.json",
+              path: "C:\\cases\\cloudtrail.json",
+              rowNum: 2,
+              epochMs: Date.parse("2026-11-30T14:05:00Z"),
+              utcText: "2026-11-30T14:05:00Z",
+              host: "aws-prod",
+              platform: "AWS",
+              logSource: "cloudtrail",
+              rawFields: {},
+            },
+          ],
+          totalMatched: 2,
+          truncated: false,
+          maxEvents: 25000,
+          hiddenNoiseCount: 42,
+        };
+      },
+    },
+  });
+  await loadFixture(app);
+
+  const hideNoiseChk = app.document.getElementById("hunting-hide-noise-chk");
+  const atimeChk = app.document.getElementById("hunting-include-atime-chk");
+  const highRiskChk = app.document.getElementById("hunting-fse-high-risk-chk");
+  hideNoiseChk.checked = true;
+  atimeChk.checked = false;
+  highRiskChk.checked = false;
+
+  highRiskChk.checked = true;
+  app.debug.getLoadedFilesForTest().push({
+    path: "C:\\cases\\messages-20261201.xz",
+    sheet: null,
+    name: "messages-20261201.xz",
+  });
+
+  app.document.getElementById("cross-batch-search-btn").dispatchEvent({ type: "click" });
+  await settleFrontend();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(lastWindowedArgs.hideBenignNoise, true);
+  assert.equal(lastWindowedArgs.includeAccessTime, false);
+  assert.equal(lastWindowedArgs.fseHighRiskOnly, true);
+
+  const platFilter = app.document.getElementById("hunting-platform-filter");
+  const hostFilter = app.document.getElementById("hunting-host-filter");
+  assert.ok(platFilter.innerHTML.includes("Linux"));
+  assert.ok(platFilter.innerHTML.includes("AWS"));
+  assert.ok(hostFilter.innerHTML.includes("linux-web-01"));
+
+  const statusText = app.document.getElementById("hunting-findings-title").textContent;
+  assert.ok(statusText.includes("42 benign noise rows hidden"));
+
+  // Threat Enrichment chain filters
+  app.debug.renderScanSummaryForTest({
+    rowsScanned: 10,
+    matchedRows: 2,
+    matchCount: 2,
+    tactics: [],
+    techniques: [],
+    chains: [
+      {
+        chainId: 1,
+        host: "linux-web-01",
+        platform: "Linux",
+        firstRow: 1,
+        lastRow: 4,
+        tacticCount: 3,
+        eventCount: 3,
+        rowCount: 3,
+        score: 85,
+        tacticNames: ["Execution", "Persistence", "Defense Evasion"],
+        techniqueNames: ["T1072", "T1136.001"],
+        sampleRows: [1, 2, 3],
+      },
+      {
+        chainId: 2,
+        host: "aws-prod",
+        platform: "AWS",
+        firstRow: 10,
+        lastRow: 15,
+        tacticCount: 2,
+        eventCount: 2,
+        rowCount: 2,
+        score: 80,
+        tacticNames: ["Initial Access", "Persistence"],
+        techniqueNames: ["T1078.004"],
+        sampleRows: [10, 11],
+      },
+    ],
+  });
+
+  const chainPlat = app.document.querySelector("#intel-chain-platform-filter");
+  const chainList = app.document.querySelector("#intel-chain-list");
+  assert.ok(chainPlat);
+  assert.equal(chainList.children.length, 2);
+
+  chainPlat.value = "Linux";
+  chainPlat.dispatchEvent({ type: "change" });
+  assert.equal(chainList.children[0].style.display, "");
+  assert.equal(chainList.children[1].style.display, "none");
+});
+
+
 
 
 

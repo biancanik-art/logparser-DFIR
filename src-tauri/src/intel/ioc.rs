@@ -878,7 +878,23 @@ const FILE_EXTENSIONS_EXCLUDE: &[&str] = &[
     "html", "htm", "md", "cfg", "ini", "reg", "inf", "cat", "manifest", "mui", "evtx",
     "etl", "pf", "lnk", "config", "properties", "service", "wasm", "map", "woff", "woff2",
     "ttf", "eot", "svg", "webp", "mp3", "mp4", "wav", "avi", "mov",
+    // Non-domain system/cloud/config suffixes common in Linux and AWS logs
+    "conf", "timeout", "xlarge", "large", "medium", "small", "micro", "nano", "so",
+    "yaml", "yml", "toml", "pid", "sock", "lock", "old", "swp", "d", "local", "internal",
+    "localhost", "localdomain", "lan", "home", "corp",
 ];
+
+fn iana_tld_set() -> &'static std::collections::HashSet<&'static str> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        include_str!("../../resources/intel/iana_tlds.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    })
+}
 
 pub fn is_valid_domain(candidate: &str) -> bool {
     let domain = candidate.trim().trim_matches('.').to_lowercase();
@@ -898,11 +914,20 @@ pub fn is_valid_domain(candidate: &str) -> bool {
         return false;
     }
     let tld = parts.last().unwrap();
-    if tld.len() < 2 || tld.len() > 24 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
-        return false;
-    }
-    if FILE_EXTENSIONS_EXCLUDE.contains(&tld) {
-        return false;
+    let is_punycode_tld = tld.starts_with("xn--")
+        && tld.len() >= 6
+        && tld.len() <= 63
+        && tld.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !is_punycode_tld {
+        if tld.len() < 2 || tld.len() > 24 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+            return false;
+        }
+        if FILE_EXTENSIONS_EXCLUDE.contains(&tld) {
+            return false;
+        }
+        if !iana_tld_set().contains(*tld) {
+            return false;
+        }
     }
     for part in &parts {
         if part.is_empty() || part.len() > 63 {
@@ -1477,6 +1502,23 @@ mod tests {
         assert!(is_valid_correlation_value("device_id", "device-998877-aabbcc"));
         assert!(is_valid_correlation_value("session_id", "session-token-12345"));
         assert!(is_valid_correlation_value("correlation_id", "7c9e6679-7425-40de-944b-e07fc1f90ae7"));
+    }
+
+    #[test]
+    fn domain_validation_rejects_non_tld_tokens_and_accepts_iana_tlds() {
+        assert!(!is_valid_domain("r5.xlarge"));
+        assert!(!is_valid_domain("client.timeout"));
+        assert!(!is_valid_domain("slurm.conf"));
+        assert!(!is_valid_domain("ip-10-0-0-1.ec2.internal"));
+        assert!(!is_valid_domain("printer.local"));
+        assert!(!is_valid_domain("sshd.service"));
+        assert!(!is_valid_domain("payload.py"));
+
+        assert!(is_valid_domain("evil.com"));
+        assert!(is_valid_domain("x.co.uk"));
+        assert!(is_valid_domain("a.xyz"));
+        assert!(is_valid_domain("bad.top"));
+        assert!(is_valid_domain("c2.ru"));
     }
 }
 

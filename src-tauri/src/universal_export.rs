@@ -10,10 +10,14 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
+const LARGE_WORKBOOK_TIMELINE_THRESHOLD: usize = 50_000;
+
 pub struct UniversalExportResult {
     pub xlsx_path: String,
     pub csv_timeline_path: String,
     pub total_exported_records: usize,
+    pub timeline_offloaded_to_csv: bool,
+    pub note: Option<String>,
 }
 
 fn json_find_str(val: &Value, candidates: &[&str]) -> Option<String> {
@@ -183,7 +187,7 @@ fn write_timeline_entry(
         notes,
     ];
 
-    if *row_idx < 1_048_570 {
+    if (*row_idx as usize) <= LARGE_WORKBOOK_TIMELINE_THRESHOLD {
         for (col_idx, val) in cols.iter().enumerate() {
             if col_idx < 16_384 {
                 master_sheet.write_string(*row_idx, col_idx as u16, *val)?;
@@ -941,6 +945,23 @@ pub fn export_forensic_workbook(
     }
 
     // Auto-filter on MASTER TIMELINE
+    let parent_dir = dest_xlsx.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest_xlsx
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("MASTER_TIMELINE");
+    let csv_path = parent_dir.join(format!("{stem}.csv"));
+    let offloaded_to_csv = total_exported > LARGE_WORKBOOK_TIMELINE_THRESHOLD;
+    if offloaded_to_csv {
+        let cap_row = (LARGE_WORKBOOK_TIMELINE_THRESHOLD + 1) as u32;
+        let _ = master_sheet.write_string(
+            cap_row,
+            0,
+            &format!(
+                "NOTE: Total timeline has {total_exported} rows (> {LARGE_WORKBOOK_TIMELINE_THRESHOLD}). Full timeline exported to sibling UTF-8 BOM CSV."
+            ),
+        );
+    }
     if row_idx > 1 {
         let last_row = std::cmp::min(row_idx - 1, 1_048_574);
         master_sheet.autofilter(0, 0, last_row, 14)?;
@@ -1529,6 +1550,8 @@ pub fn export_forensic_workbook(
         xlsx_path: dest_xlsx.to_string_lossy().to_string(),
         csv_timeline_path: csv_path.to_string_lossy().to_string(),
         total_exported_records: total_exported,
+        timeline_offloaded_to_csv: total_exported > LARGE_WORKBOOK_TIMELINE_THRESHOLD,
+        note: None,
     })
 }
 
@@ -1616,7 +1639,15 @@ pub fn export_multi_file_forensic_workbook(
             let dest_ip = ev.raw_fields.get("dest_ip").or_else(|| ev.raw_fields.get("destination_ip")).cloned().unwrap_or_default();
             let event_id = ev.raw_fields.get("event_id").or_else(|| ev.raw_fields.get("eventid")).or_else(|| ev.raw_fields.get("id")).cloned().unwrap_or_default();
             let evidence_source = format!("{}#row={}", ev.file_name, ev.row_num);
-            let notes = ev.details.clone().unwrap_or_else(|| "Correlated Master Timeline event".to_string());
+            let base_notes = ev.details.clone().unwrap_or_else(|| "Correlated Master Timeline event".to_string());
+            let notes = match (ev.platform.as_deref(), ev.log_source.as_deref()) {
+                (Some(p), Some(s)) if !p.is_empty() || !s.is_empty() => {
+                    format!("[{p} / {s}] {base_notes}")
+                }
+                (Some(p), None) if !p.is_empty() => format!("[{p}] {base_notes}"),
+                (None, Some(s)) if !s.is_empty() => format!("[{s}] {base_notes}"),
+                _ => base_notes,
+            };
 
             let _ = write_timeline_entry(
                 master_sheet,
@@ -1868,6 +1899,23 @@ pub fn export_multi_file_forensic_workbook(
     }
     }
 
+    let parent_dir = dest_xlsx.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest_xlsx
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("MASTER_TIMELINE");
+    let csv_path = parent_dir.join(format!("{stem}.csv"));
+    let offloaded_to_csv = total_exported > LARGE_WORKBOOK_TIMELINE_THRESHOLD;
+    if offloaded_to_csv {
+        let cap_row = (LARGE_WORKBOOK_TIMELINE_THRESHOLD + 1) as u32;
+        let _ = master_sheet.write_string(
+            cap_row,
+            0,
+            &format!(
+                "NOTE: Total timeline has {total_exported} rows (> {LARGE_WORKBOOK_TIMELINE_THRESHOLD}). Full timeline exported to sibling UTF-8 BOM CSV."
+            ),
+        );
+    }
     if row_idx > 1 {
         let last_row = std::cmp::min(row_idx - 1, 1_048_574);
         master_sheet.autofilter(0, 0, last_row, 14)?;
@@ -2058,6 +2106,18 @@ pub fn export_multi_file_forensic_workbook(
         inv_sheet.write_string(inv_row_idx, 7, &format!("Imported {} records from {}", count, path_str))?;
         inv_row_idx += 1;
     }
+    if offloaded_to_csv {
+        let _ = inv_sheet.write_string(inv_row_idx, 0, "Master Timeline CSV (>50k rows)");
+        let _ = inv_sheet.write_string(inv_row_idx, 3, &*csv_path.to_string_lossy());
+        let _ = inv_sheet.write_string(inv_row_idx, 4, "Yes");
+        let _ = inv_sheet.write_string(inv_row_idx, 5, analyst_name);
+        let _ = inv_sheet.write_string(
+            inv_row_idx,
+            7,
+            &format!("Offloaded all {total_exported} timeline rows to sibling UTF-8 BOM CSV because count exceeded {LARGE_WORKBOOK_TIMELINE_THRESHOLD}"),
+        );
+        inv_row_idx += 1;
+    }
     if inv_row_idx > 1 {
         let last_row = std::cmp::min(inv_row_idx - 1, 1_048_574);
         inv_sheet.autofilter(0, 0, last_row, 7)?;
@@ -2117,18 +2177,24 @@ pub fn export_multi_file_forensic_workbook(
         .save(dest_xlsx)
         .with_context(|| format!("saving workbook to {}", dest_xlsx.display()))?;
 
-    let parent_dir = dest_xlsx.parent().unwrap_or_else(|| Path::new("."));
-    let stem = dest_xlsx
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("MASTER_TIMELINE");
-    let csv_path = parent_dir.join(format!("{stem}.csv"));
     let mut csv_file = File::create(&csv_path)?;
+    csv_file.write_all(&[0xEF, 0xBB, 0xBF])?;
     csv_file.write_all(csv_lines.join("\n").as_bytes())?;
+
+    let note = if offloaded_to_csv {
+        Some(format!(
+            "Master Timeline exceeded {LARGE_WORKBOOK_TIMELINE_THRESHOLD} rows ({total_exported} rows): full timeline written to sibling CSV {}",
+            csv_path.display()
+        ))
+    } else {
+        None
+    };
 
     Ok(UniversalExportResult {
         xlsx_path: dest_xlsx.to_string_lossy().to_string(),
         csv_timeline_path: csv_path.to_string_lossy().to_string(),
         total_exported_records: total_exported,
+        timeline_offloaded_to_csv: offloaded_to_csv,
+        note,
     })
 }

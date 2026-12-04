@@ -709,6 +709,15 @@ pub fn query_session_page(
                 .and_then(|j| serde_json::from_str(&j).ok())
                 .unwrap_or_default();
 
+            let platform = raw_fields
+                .get("norm_platform")
+                .or_else(|| raw_fields.get("platform"))
+                .cloned();
+            let log_source = raw_fields
+                .get("norm_log_source")
+                .or_else(|| raw_fields.get("log_source"))
+                .cloned();
+
             Ok(CorrelatedTimelineEvent {
                 file_name,
                 path,
@@ -721,6 +730,8 @@ pub fn query_session_page(
                 details,
                 mitre_tags,
                 raw_fields,
+                platform,
+                log_source,
             })
         })
         .map_err(|e| format!("Query map error: {e}"))?;
@@ -1124,7 +1135,7 @@ pub async fn export_unified_timeline_session_xlsx(
 
         let manifest_meta = [
             ("Export Type", "logparser-DFIR Complete Master Timeline"),
-            ("Application Version", "0.3.9"),
+            ("Application Version", env!("CARGO_PKG_VERSION")),
             ("Expected Matching Events", &expected_count.to_string()),
             ("Total Exported Events", &total_exported.to_string()),
             ("Sheets Created", &current_sheet_num.to_string()),

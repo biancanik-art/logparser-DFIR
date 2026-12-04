@@ -1,9 +1,11 @@
 use crate::db::{self, ColumnMeta};
 use crate::header_utils::sanitize_headers;
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use bzip2::read::MultiBzDecoder;
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use evtx::EvtxParser;
-use flate2::read::{GzDecoder, MultiGzDecoder};
+use flate2::read::MultiGzDecoder;
+use lzma_rust2::XzReader;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -15,9 +17,20 @@ const BATCH_SIZE: usize = 5000;
 const INITIAL_SCHEMA_SAMPLE_SIZE: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionKind {
+    None,
+    Gzip,
+    Xz,
+    Bzip2,
+    Zip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UniversalFormat {
     Csv,
     Tsv,
+    CompressedCsv,
+    CompressedTsv,
     Json,
     CompressedJson,
     JsonLines,
@@ -36,30 +49,186 @@ pub struct UniversalImportResult {
     pub warning: Option<String>,
 }
 
-pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
+pub fn compression_and_inner_name(path: &Path) -> (CompressionKind, String) {
     let file_name = path
         .file_name()
         .and_then(|f| f.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if file_name.ends_with(".json.gz") {
-        return Ok(UniversalFormat::CompressedJson);
+    if let Some(stem) = file_name.strip_suffix(".gz") {
+        (CompressionKind::Gzip, stem.to_string())
+    } else if let Some(stem) = file_name.strip_suffix(".xz") {
+        (CompressionKind::Xz, stem.to_string())
+    } else if let Some(stem) = file_name.strip_suffix(".bz2") {
+        (CompressionKind::Bzip2, stem.to_string())
+    } else if let Some(stem) = file_name.strip_suffix(".zip") {
+        (CompressionKind::Zip, stem.to_string())
+    } else {
+        (CompressionKind::None, file_name)
     }
+}
 
-    if file_name.ends_with(".gz") {
-        // `.jsonl.gz`, `.log.gz`, `.txt.gz`, rotated `syslog.2.gz`, ... — the inner name is not
-        // reliable, so sniff the decompressed content. Plain-text logs must not be parsed as
-        // JSONL (every line would land in `_parse_failures` and the grid would be empty).
-        let looks_json = File::open(path)
+struct ZipStreamingReader {
+    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    current: Vec<u8>,
+    pos: usize,
+}
+
+impl ZipStreamingReader {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening zip {}", path.display()))?;
+        let mut archive =
+            zip::ZipArchive::new(file).with_context(|| format!("reading zip {}", path.display()))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(16);
+        std::thread::spawn(move || {
+            let mut emitted_any = false;
+            for idx in 0..archive.len() {
+                let mut entry = match archive.by_index(idx) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = tx.send(Err(std::io::Error::other(e.to_string())));
+                        break;
+                    }
+                };
+                if entry.is_dir() {
+                    continue;
+                }
+                let lower = entry.name().to_ascii_lowercase();
+                if lower.ends_with(".png")
+                    || lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".gif")
+                    || lower.ends_with(".ico")
+                    || lower.ends_with(".exe")
+                    || lower.ends_with(".dll")
+                    || lower.ends_with(".so")
+                    || lower.ends_with(".sqlite3")
+                    || lower.ends_with(".db")
+                {
+                    continue;
+                }
+                if emitted_any && tx.send(Ok(b"\n".to_vec())).is_err() {
+                    return;
+                }
+                emitted_any = true;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match entry.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            rx,
+            current: Vec::new(),
+            pos: 0,
+        })
+    }
+}
+
+impl Read for ZipStreamingReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.current.len() {
+            match self.rx.recv() {
+                Ok(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(0),
+            }
+        }
+        let avail = &self.current[self.pos..];
+        let take = avail.len().min(out.len());
+        out[..take].copy_from_slice(&avail[..take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
+
+pub fn open_path_decompressed_reader(path: &Path) -> Result<Box<dyn Read>> {
+    let (kind, _) = compression_and_inner_name(path);
+    match kind {
+        CompressionKind::None => Ok(Box::new(File::open(path)?)),
+        CompressionKind::Gzip => Ok(Box::new(MultiGzDecoder::new(File::open(path)?))),
+        CompressionKind::Xz => Ok(Box::new(XzReader::new(File::open(path)?, true))),
+        CompressionKind::Bzip2 => Ok(Box::new(MultiBzDecoder::new(File::open(path)?))),
+        CompressionKind::Zip => Ok(Box::new(ZipStreamingReader::open(path)?)),
+    }
+}
+
+fn is_known_text_log_name(lower_name: &str) -> bool {
+    lower_name == "syslog"
+        || lower_name == "messages"
+        || lower_name == "secure"
+        || lower_name == "auth.log"
+        || lower_name == "cron"
+        || lower_name == "maillog"
+        || lower_name == "dmesg"
+        || lower_name == "boot.log"
+        || lower_name == "minion"
+        || lower_name == "bash_history"
+        || lower_name == ".bash_history"
+        || lower_name == ".zsh_history"
+        || lower_name.ends_with(".bash_history")
+        || lower_name.ends_with(".zsh_history")
+        || lower_name.starts_with("messages-")
+        || lower_name.starts_with("secure-")
+        || lower_name.starts_with("cron-")
+        || lower_name.starts_with("maillog-")
+        || lower_name.starts_with("minion-")
+        || lower_name.starts_with("audit.log")
+        || lower_name.starts_with("access.log")
+        || lower_name.starts_with("error.log")
+        || lower_name.starts_with("mysqld.log")
+        || lower_name.starts_with("amazon-ssm-agent.log")
+        || lower_name.contains(".log-")
+}
+
+pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
+    let (compression, inner_name) = compression_and_inner_name(path);
+
+    if compression != CompressionKind::None {
+        if inner_name.ends_with(".json") {
+            return Ok(UniversalFormat::CompressedJson);
+        }
+        if inner_name.ends_with(".jsonl") || inner_name.ends_with(".ndjson") {
+            return Ok(UniversalFormat::CompressedJsonLines);
+        }
+        if inner_name.ends_with(".csv") {
+            return Ok(UniversalFormat::CompressedCsv);
+        }
+        if inner_name.ends_with(".tsv") || inner_name.ends_with(".tab") {
+            return Ok(UniversalFormat::CompressedTsv);
+        }
+        // `.jsonl.gz`, `.log.xz`, `messages-20261201.xz`, `audit.log.2.bz2`, triage `.zip`, ...
+        let looks_json = open_path_decompressed_reader(path)
             .ok()
-            .map(|f| first_line_looks_like_json(BufReader::new(GzDecoder::new(f))))
-            .unwrap_or(true);
+            .map(|r| first_line_looks_like_json(BufReader::new(r)))
+            .unwrap_or(false);
         return Ok(if looks_json {
             UniversalFormat::CompressedJsonLines
         } else {
             UniversalFormat::CompressedSyslog
         });
+    }
+
+    if is_known_text_log_name(&inner_name) {
+        return Ok(sniff_text_log_format(path));
     }
 
     let ext = path
@@ -370,6 +539,10 @@ pub fn import_stream_into_db(
         ("norm_host", "Host / Device"),
         ("norm_process", "Process / Command"),
         ("norm_req_id", "Request / Correlation ID"),
+        ("command", "Command"),
+        ("norm_platform", "Platform"),
+        ("norm_log_source", "Log Source"),
+        ("norm_noise", "Noise Classification"),
         ("raw_evidence", "Original Evidence"),
     ];
 
@@ -452,7 +625,14 @@ pub fn import_stream_into_db(
                 }
                 batch.push((row_count, parsed_fields, raw_str));
                 if batch.len() >= BATCH_SIZE {
-                    insert_batch(&mut conn, &insert_sql, &column_sources, &batch)?;
+                    insert_batch(
+                        &mut conn,
+                        &insert_sql,
+                        &column_sources,
+                        &batch,
+                        source_path,
+                        format,
+                    )?;
                     batch.clear();
                     on_progress(row_count as u64, 0);
                 }
@@ -471,7 +651,14 @@ pub fn import_stream_into_db(
     }
 
     if !batch.is_empty() {
-        insert_batch(&mut conn, &insert_sql, &column_sources, &batch)?;
+        insert_batch(
+            &mut conn,
+            &insert_sql,
+            &column_sources,
+            &batch,
+            source_path,
+            format,
+        )?;
         batch.clear();
     }
     on_progress(row_count as u64, row_count as u64);
@@ -532,11 +719,78 @@ enum ColumnSource {
     Field(String),
 }
 
+fn infer_platform_and_source(
+    fields: &HashMap<String, String>,
+    source_path: &Path,
+    format: UniversalFormat,
+) -> (String, String) {
+    if let (Some(p), Some(s)) = (fields.get("norm_platform"), fields.get("norm_log_source")) {
+        if !p.is_empty() && !s.is_empty() {
+            return (p.clone(), s.clone());
+        }
+    }
+
+    if format == UniversalFormat::Evtx {
+        return ("Windows".to_string(), "evtx".to_string());
+    }
+
+    let lower_path = source_path.to_string_lossy().to_ascii_lowercase();
+    if fields.contains_key("eventSource")
+        || fields.contains_key("awsRegion")
+        || fields.contains_key("userIdentity.arn")
+    {
+        return ("AWS".to_string(), "cloudtrail".to_string());
+    }
+    if fields.contains_key("userPrincipalName")
+        || fields.contains_key("aadTenantId")
+        || fields.contains_key("Workload")
+    {
+        return ("Azure/M365".to_string(), "entra-m365".to_string());
+    }
+    if lower_path.contains("salt") || lower_path.contains("minion") {
+        return ("Linux".to_string(), "salt-minion".to_string());
+    }
+    if lower_path.contains("audit.log") {
+        return ("Linux".to_string(), "auditd".to_string());
+    }
+    if lower_path.contains("bash_history") || lower_path.contains("zsh_history") {
+        return ("Linux".to_string(), "bash_history".to_string());
+    }
+    if lower_path.contains("nginx")
+        || lower_path.contains("apache")
+        || lower_path.contains("httpd")
+        || lower_path.contains("access.log")
+    {
+        return ("Web".to_string(), "web-access".to_string());
+    }
+    if lower_path.contains("cloud-init") {
+        return ("Linux".to_string(), "cloud-init".to_string());
+    }
+    if lower_path.contains("amazon-ssm-agent") {
+        return ("Linux".to_string(), "ssm-agent".to_string());
+    }
+    if lower_path.contains("mysqld") {
+        return ("Linux".to_string(), "mysqld".to_string());
+    }
+    if lower_path.contains("messages")
+        || lower_path.contains("syslog")
+        || lower_path.contains("secure")
+        || lower_path.contains("auth.log")
+        || lower_path.contains("cron")
+        || lower_path.contains("maillog")
+    {
+        return ("Linux".to_string(), "syslog".to_string());
+    }
+    ("Unknown".to_string(), "log".to_string())
+}
+
 fn insert_batch(
     conn: &mut Connection,
     insert_sql: &str,
     column_sources: &[ColumnSource],
     batch: &[(i64, HashMap<String, String>, String)],
+    source_path: &Path,
+    format: UniversalFormat,
 ) -> Result<()> {
     let tx = conn.transaction()?;
     {
@@ -544,6 +798,24 @@ fn insert_batch(
         for (row_num, fields, raw_str) in batch {
             let (norm_time, norm_ip, norm_user, norm_host, norm_process, norm_req_id) =
                 extract_normalized_fields(fields);
+            let command_val = fields
+                .get("command")
+                .cloned()
+                .or_else(|| fields.get("cmd").cloned());
+            let (default_platform, default_source) =
+                infer_platform_and_source(fields, source_path, format);
+            let norm_platform = fields
+                .get("norm_platform")
+                .cloned()
+                .unwrap_or(default_platform);
+            let norm_log_source = fields
+                .get("norm_log_source")
+                .cloned()
+                .unwrap_or(default_source);
+            let norm_noise = fields
+                .get("norm_noise")
+                .cloned()
+                .or_else(|| classify_benign_noise(raw_str));
 
             let mut values: Vec<Option<String>> = Vec::with_capacity(column_sources.len() + 1);
             values.push(Some(row_num.to_string()));
@@ -557,6 +829,10 @@ fn insert_batch(
                         "norm_host" => values.push(norm_host.clone()),
                         "norm_process" => values.push(norm_process.clone()),
                         "norm_req_id" => values.push(norm_req_id.clone()),
+                        "command" => values.push(command_val.clone()),
+                        "norm_platform" => values.push(Some(norm_platform.clone())),
+                        "norm_log_source" => values.push(Some(norm_log_source.clone())),
+                        "norm_noise" => values.push(norm_noise.clone()),
                         "raw_evidence" => values.push(Some(raw_str.clone())),
                         _ => values.push(None),
                     },
@@ -584,17 +860,19 @@ trait RecordStream {
 struct LineRecordStream<R: Read> {
     reader: BufReader<R>,
     format: UniversalFormat,
+    ctx: LogStreamContext,
     line_buf: Vec<u8>,
     finished: bool,
 }
 
 impl<R: Read> LineRecordStream<R> {
-    fn new(reader: R, format: UniversalFormat) -> Self {
+    fn new(reader: R, format: UniversalFormat, source_path: &Path) -> Self {
         let mut reader = BufReader::with_capacity(256 * 1024, reader);
         skip_utf8_bom(&mut reader);
         Self {
             reader,
             format,
+            ctx: LogStreamContext::for_path(source_path),
             line_buf: Vec::new(),
             finished: false,
         }
@@ -603,8 +881,7 @@ impl<R: Read> LineRecordStream<R> {
 
 impl<R: Read> RecordStream for LineRecordStream<R> {
     fn next_record(&mut self) -> Option<RecordResult> {
-        // Loop (not recurse) over blank lines: logs with long runs of empty lines must not
-        // blow the stack.
+        // Loop (not recurse) over blank lines and `.bash_history` `#<epoch>` metadata lines.
         loop {
             if self.finished {
                 return None;
@@ -613,7 +890,7 @@ impl<R: Read> RecordStream for LineRecordStream<R> {
             match self.reader.read_until(b'\n', &mut self.line_buf) {
                 Ok(0) => return None,
                 Ok(_) => {}
-                // A corrupt/truncated gzip member or disk error: report once and stop rather
+                // A corrupt/truncated compressed member or disk error: report once and stop rather
                 // than spinning on the same error forever.
                 Err(e) => {
                     self.line_buf.clear();
@@ -628,28 +905,30 @@ impl<R: Read> RecordStream for LineRecordStream<R> {
                 continue;
             }
 
-            return match self.format {
+            match self.format {
                 UniversalFormat::JsonLines | UniversalFormat::CompressedJsonLines => {
-                    match serde_json::from_str::<Value>(raw) {
+                    return match serde_json::from_str::<Value>(raw) {
                         Ok(val) => {
                             let mut fields = HashMap::new();
                             flatten_json_value("", &val, &mut fields);
                             Some(Ok((fields, raw.to_string())))
                         }
                         Err(e) => Some(Err((format!("JSONL parse error: {e}"), raw.to_string()))),
-                    }
+                    };
                 }
                 UniversalFormat::Syslog | UniversalFormat::CompressedSyslog => {
                     let mut fields = HashMap::new();
-                    parse_syslog_line(raw, &mut fields);
-                    Some(Ok((fields, raw.to_string())))
+                    if !parse_syslog_line_with_ctx(raw, &mut self.ctx, &mut fields) {
+                        continue;
+                    }
+                    return Some(Ok((fields, raw.to_string())));
                 }
                 _ => {
                     let mut fields = HashMap::new();
                     fields.insert("message".to_string(), raw.to_string());
-                    Some(Ok((fields, raw.to_string())))
+                    return Some(Ok((fields, raw.to_string())));
                 }
-            };
+            }
         }
     }
 }
@@ -718,26 +997,22 @@ fn open_record_stream(
 ) -> Result<Box<dyn RecordStream>> {
     match format {
         UniversalFormat::CompressedJsonLines | UniversalFormat::CompressedSyslog => {
-            let file = File::open(source_path)?;
-            // MultiGzDecoder: rotated/concatenated logs are frequently multi-member gzip
-            // streams; GzDecoder silently stops after the first member.
-            let gz = MultiGzDecoder::new(file);
-            Ok(Box::new(LineRecordStream::new(gz, format)))
+            let reader = open_path_decompressed_reader(source_path)?;
+            Ok(Box::new(LineRecordStream::new(reader, format, source_path)))
         }
         UniversalFormat::JsonLines | UniversalFormat::Syslog => {
             let file = File::open(source_path)?;
-            Ok(Box::new(LineRecordStream::new(file, format)))
+            Ok(Box::new(LineRecordStream::new(file, format, source_path)))
         }
         UniversalFormat::Evtx => Ok(Box::new(EvtxRecordStream::new(source_path)?)),
         UniversalFormat::Json | UniversalFormat::CompressedJson => {
             let compressed = format == UniversalFormat::CompressedJson;
             let open_reader = || -> Result<Box<dyn Read>> {
-                let file = File::open(source_path)?;
-                Ok(if compressed {
-                    Box::new(MultiGzDecoder::new(file))
+                if compressed {
+                    open_path_decompressed_reader(source_path)
                 } else {
-                    Box::new(file)
-                })
+                    Ok(Box::new(File::open(source_path)?))
+                }
             };
             let mut reader = BufReader::with_capacity(256 * 1024, open_reader()?);
             skip_utf8_bom(&mut reader);
@@ -752,7 +1027,11 @@ fn open_record_stream(
                     } else {
                         UniversalFormat::JsonLines
                     };
-                    return Ok(Box::new(LineRecordStream::new(open_reader()?, line_format)));
+                    return Ok(Box::new(LineRecordStream::new(
+                        open_reader()?,
+                        line_format,
+                        source_path,
+                    )));
                 }
             };
             let items: Vec<Value> = match root_val {
@@ -811,7 +1090,7 @@ fn open_record_stream(
         }
         _ => {
             let file = File::open(source_path)?;
-            Ok(Box::new(LineRecordStream::new(file, format)))
+            Ok(Box::new(LineRecordStream::new(file, format, source_path)))
         }
     }
 }
@@ -846,29 +1125,763 @@ fn sample_records(
     Ok((sorted_cols, sample_rows))
 }
 
-fn parse_syslog_line(line: &str, fields: &mut HashMap<String, String>) {
+#[derive(Debug, Clone)]
+struct LogStreamContext {
+    source_name: String,
+    source_path_lower: String,
+    default_offset_secs: Option<i32>,
+    pending_bash_epoch: Option<i64>,
+    last_seen_timestamp: Option<String>,
+    fallback_year: i32,
+}
+
+impl LogStreamContext {
+    fn for_path(path: &Path) -> Self {
+        let (_, inner_name) = compression_and_inner_name(path);
+        let source_path_lower = path.to_string_lossy().to_ascii_lowercase();
+        let fallback_year = infer_fallback_year(path, &inner_name);
+        let default_offset_secs = infer_host_default_offset_secs(path);
+        Self {
+            source_name: inner_name,
+            source_path_lower,
+            default_offset_secs,
+            pending_bash_epoch: None,
+            last_seen_timestamp: None,
+            fallback_year,
+        }
+    }
+}
+
+fn infer_fallback_year(path: &Path, inner_name: &str) -> i32 {
+    // Prefer a rotated date suffix like `messages-20261201` -> 2026
+    for seg in inner_name.split(|c: char| !c.is_ascii_digit()) {
+        if seg.len() == 8 && (seg.starts_with("20") || seg.starts_with("19")) {
+            if let Ok(year) = seg[..4].parse::<i32>() {
+                if (1990..=2100).contains(&year) {
+                    return year;
+                }
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(mtime) = meta.modified() {
+            let dt: DateTime<Utc> = mtime.into();
+            return dt.year();
+        }
+    }
+    Utc::now().year()
+}
+
+fn infer_host_default_offset_secs(source_path: &Path) -> Option<i32> {
+    // 1. Walk up looking for `<root>/etc/localtime` (TZif binary or symlink)
+    let mut cur = source_path.parent();
+    for _ in 0..5 {
+        let Some(dir) = cur else { break };
+        let localtime = dir.join("etc").join("localtime");
+        if localtime.exists() {
+            if let Ok(target) = std::fs::read_link(&localtime) {
+                let tstr = target.to_string_lossy();
+                if let Some(pos) = tstr.find("zoneinfo") {
+                    let tz_name = tstr[pos + "zoneinfo".len()..].trim_start_matches(['/', '\\']);
+                    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
+                        let probe = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single()?;
+                        use chrono::Offset;
+                        return Some(tz.offset_from_utc_datetime(&probe.naive_utc()).fix().local_minus_utc());
+                    }
+                }
+            }
+            if let Ok(bytes) = std::fs::read(&localtime) {
+                if let Some(secs) = parse_tzif_footer_offset_secs(&bytes) {
+                    return Some(secs);
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+
+    // 2. Check sibling `messages` / `syslog` / `messages-*` in the same or `var/log` dir for an RFC3339 offset.
+    if let Some(parent) = source_path.parent() {
+        for dir in [Some(parent), parent.parent()] {
+            let Some(d) = dir else { continue };
+            for candidate in ["messages", "syslog"] {
+                let p = d.join(candidate);
+                if p.is_file() && p != source_path {
+                    if let Some(secs) = sniff_rfc3339_offset_from_file(&p) {
+                        return Some(secs);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_tzif_footer_offset_secs(bytes: &[u8]) -> Option<i32> {
+    if bytes.len() < 44 || !bytes.starts_with(b"TZif") {
+        return None;
+    }
+    // TZif v2+ ends with `\n<POSIX-TZ-STRING>\n`
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let nl = trimmed.iter().rposition(|&b| b == b'\n')?;
+    let posix = std::str::from_utf8(&trimmed[nl + 1..]).ok()?.trim();
+    if posix.is_empty() {
+        return None;
+    }
+    // Parse standard offset after leading alphabetic/bracketed zone name (e.g. `CET-1CEST...`, `EST5EDT`, `UTC0`)
+    let rest = if posix.starts_with('<') {
+        posix.split_once('>')?.1
+    } else {
+        posix.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+    };
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '+' || c == '-' || c == ':'))
+        .unwrap_or(rest.len());
+    let off_str = &rest[..end];
+    if off_str.is_empty() {
+        return None;
+    }
+    // POSIX TZ sign is inverted: negative means east of UTC (`CET-1` => UTC+1).
+    let (posix_sign, digits) = if let Some(s) = off_str.strip_prefix('-') {
+        (1, s)
+    } else if let Some(s) = off_str.strip_prefix('+') {
+        (-1, s)
+    } else {
+        (-1, off_str)
+    };
+    let mut parts = digits.split(':');
+    let hours: i32 = parts.next()?.parse().ok()?;
+    let mins: i32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    let secs = posix_sign * (hours * 3600 + mins * 60);
+    if (-14 * 3600..=14 * 3600).contains(&secs) {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+fn sniff_rfc3339_offset_from_file(path: &Path) -> Option<i32> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    for _ in 0..32 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let first_tok = line.split_whitespace().next().unwrap_or("");
+        if let Ok(dt) = DateTime::parse_from_rfc3339(first_tok) {
+            return Some(dt.offset().local_minus_utc());
+        }
+    }
+    None
+}
+
+fn format_utc_from_naive(naive: NaiveDateTime, offset_secs: Option<i32>) -> String {
+    if let Some(secs) = offset_secs {
+        if let Some(offset) = FixedOffset::east_opt(secs) {
+            if let Some(dt) = offset.from_local_datetime(&naive).single() {
+                return dt.with_timezone(&Utc).to_rfc3339();
+            }
+        }
+    }
+    DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).to_rfc3339()
+}
+
+fn decode_hex_proctitle(hex: &str) -> Option<String> {
+    let clean = hex.trim().trim_matches('"');
+    if clean.len() < 4 || clean.len() % 2 != 0 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let byte = u8::from_str_radix(&clean[i..i + 2], 16).ok()?;
+        out.push(if byte == 0 { b' ' } else { byte });
+    }
+    let decoded = String::from_utf8_lossy(&out).trim().to_string();
+    if decoded.chars().all(|c| !c.is_control() || c == ' ') && !decoded.is_empty() {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+fn parse_auditd_line(line: &str, fields: &mut HashMap<String, String>) -> bool {
+    let Some(audit_pos) = line.find("msg=audit(") else {
+        return false;
+    };
+    let after = &line[audit_pos + "msg=audit(".len()..];
+    let Some(close_pos) = after.find(')') else {
+        return false;
+    };
+    let inside = &after[..close_pos];
+    let epoch_part = inside.split(':').next().unwrap_or("");
+    let (secs, millis) = if let Some((s, ms)) = epoch_part.split_once('.') {
+        let s_val = s.parse::<i64>().unwrap_or(0);
+        let ms_str = &ms[..ms.len().min(3)];
+        let ms_val = match ms_str.len() {
+            0 => 0,
+            1 => ms_str.parse::<i64>().unwrap_or(0) * 100,
+            2 => ms_str.parse::<i64>().unwrap_or(0) * 10,
+            _ => ms_str.parse::<i64>().unwrap_or(0),
+        };
+        (s_val, ms_val)
+    } else {
+        (epoch_part.parse::<i64>().unwrap_or(0), 0)
+    };
+    if secs > 0 {
+        if let Some(dt) = Utc.timestamp_millis_opt(secs * 1000 + millis).single() {
+            fields.insert("timestamp".to_string(), dt.to_rfc3339());
+        }
+    }
+    if let Some(audit_id) = inside.split(':').nth(1) {
+        fields.insert("audit_id".to_string(), audit_id.to_string());
+    }
+
+    let mut acct = None;
+    let mut auid = None;
+    let mut uid = None;
+    let mut comm = None;
+    let mut exe = None;
+    let mut cmd_val = None;
+    let mut proctitle = None;
+
+    for tok in line.split_whitespace() {
+        let Some((k, raw_v)) = tok.split_once('=') else {
+            continue;
+        };
+        let v = raw_v.trim_matches('"').trim_matches('\'');
+        if v.is_empty() || v == "?" || v == "(null)" {
+            continue;
+        }
+        match k {
+            "type" => {
+                fields.insert("audit_type".to_string(), v.to_string());
+            }
+            "acct" => acct = Some(v.to_string()),
+            "auid" => auid = Some(v.to_string()),
+            "uid" => uid = Some(v.to_string()),
+            "comm" => comm = Some(v.to_string()),
+            "exe" => exe = Some(v.to_string()),
+            "cmd" => cmd_val = Some(v.to_string()),
+            "proctitle" => {
+                proctitle = decode_hex_proctitle(v).or_else(|| Some(v.to_string()));
+            }
+            "addr" => {
+                if v.parse::<std::net::IpAddr>().is_ok() {
+                    fields.insert("ip".to_string(), v.to_string());
+                }
+            }
+            "hostname" => {
+                if v != "?" {
+                    fields.insert("hostname".to_string(), v.to_string());
+                }
+            }
+            "res" => {
+                fields.insert("result".to_string(), v.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(u) = acct.or(auid).or(uid) {
+        fields.insert("user".to_string(), u);
+    }
+    if let Some(p) = comm.or_else(|| exe.clone()) {
+        fields.insert("process".to_string(), p);
+    }
+    if let Some(c) = proctitle.or(cmd_val).or(exe) {
+        fields.insert("command".to_string(), c);
+    }
+    fields.insert("message".to_string(), line.to_string());
+    fields.insert("norm_platform".to_string(), "Linux".to_string());
+    fields.insert("norm_log_source".to_string(), "auditd".to_string());
+    true
+}
+
+fn parse_salt_minion_line(
+    line: &str,
+    ctx: &LogStreamContext,
+    fields: &mut HashMap<String, String>,
+) -> bool {
+    // Format: `2026-11-30 14:22:01,123 [salt.minion][INFO    ][1234] Executing command ...`
+    if line.len() < 24 {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    if !(bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && (bytes[19] == b',' || bytes[19] == b'.'))
+    {
+        return false;
+    }
+    let ts_end = line[19..]
+        .find(' ')
+        .map(|i| 19 + i)
+        .unwrap_or(line.len());
+    let rest = line[ts_end..].trim_start();
+    if !rest.starts_with('[') {
+        return false;
+    }
+    let ts_norm = line[..ts_end].replace(',', ".");
+    let Ok(naive) = NaiveDateTime::parse_from_str(&ts_norm, "%Y-%m-%d %H:%M:%S%.f") else {
+        return false;
+    };
+    fields.insert(
+        "timestamp".to_string(),
+        format_utc_from_naive(naive, ctx.default_offset_secs),
+    );
+
+    let mut remainder = rest;
+    let mut brackets = Vec::new();
+    for _ in 0..3 {
+        if let Some(r) = remainder.strip_prefix('[') {
+            if let Some((inner, after)) = r.split_once(']') {
+                brackets.push(inner.trim().to_string());
+                remainder = after.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    if let Some(module) = brackets.first() {
+        fields.insert("process".to_string(), module.clone());
+    }
+    if let Some(level) = brackets.get(1) {
+        fields.insert("level".to_string(), level.clone());
+    }
+    if let Some(pid) = brackets.get(2) {
+        fields.insert("pid".to_string(), pid.clone());
+    }
+    fields.insert("message".to_string(), remainder.to_string());
+    if remainder.contains("Executing command")
+        || remainder.contains("cmd.run")
+        || remainder.contains("cmd.script")
+    {
+        fields.insert("command".to_string(), remainder.to_string());
+    }
+    fields.insert("norm_platform".to_string(), "Linux".to_string());
+    fields.insert("norm_log_source".to_string(), "salt-minion".to_string());
+    true
+}
+
+fn parse_web_access_line(line: &str, fields: &mut HashMap<String, String>) -> bool {
+    // Common/Combined: `<ip> <ident> <user> [30/Nov/2026:14:22:01 +0100] "GET /path HTTP/1.1" 200 1234 "..." "UA"`
+    let Some((before_bracket, after_bracket)) = line.split_once('[') else {
+        return false;
+    };
+    let Some((ts_inner, after_ts)) = after_bracket.split_once(']') else {
+        return false;
+    };
+    let Ok(dt) = DateTime::parse_from_str(ts_inner.trim(), "%d/%b/%Y:%H:%M:%S %z") else {
+        return false;
+    };
+    let prefix_parts: Vec<&str> = before_bracket.split_whitespace().collect();
+    if prefix_parts.is_empty() {
+        return false;
+    }
+    if prefix_parts[0].parse::<std::net::IpAddr>().is_ok() {
+        fields.insert("ip".to_string(), prefix_parts[0].to_string());
+    }
+    if let Some(u) = prefix_parts.get(2) {
+        if *u != "-" {
+            fields.insert("user".to_string(), (*u).to_string());
+        }
+    }
+    fields.insert("timestamp".to_string(), dt.with_timezone(&Utc).to_rfc3339());
+
+    let after_ts = after_ts.trim_start();
+    if let Some(rest_quote) = after_ts.strip_prefix('"') {
+        if let Some((req_line, tail)) = rest_quote.split_once('"') {
+            let req_parts: Vec<&str> = req_line.split_whitespace().collect();
+            if let Some(method) = req_parts.first() {
+                fields.insert("method".to_string(), (*method).to_string());
+            }
+            if let Some(uri) = req_parts.get(1) {
+                fields.insert("uri".to_string(), (*uri).to_string());
+                fields.insert(
+                    "command".to_string(),
+                    format!("{} {}", req_parts.first().copied().unwrap_or(""), uri).trim().to_string(),
+                );
+            }
+            if let Some(status) = tail.split_whitespace().next() {
+                if status.bytes().all(|b| b.is_ascii_digit()) {
+                    fields.insert("status".to_string(), status.to_string());
+                }
+            }
+            // Extract final quoted string as User-Agent if present
+            if let Some(last_end) = tail.rfind('"') {
+                if let Some(prev_start) = tail[..last_end].rfind('"') {
+                    let ua = &tail[prev_start + 1..last_end];
+                    if !ua.is_empty() && ua != "-" {
+                        fields.insert("user_agent".to_string(), ua.to_string());
+                    }
+                }
+            }
+        }
+    }
+    fields.insert("message".to_string(), line.to_string());
+    fields.insert("norm_platform".to_string(), "Web".to_string());
+    fields.insert("norm_log_source".to_string(), "web-access".to_string());
+    true
+}
+
+fn try_parse_leading_iso_or_split_timestamp(
+    line: &str,
+    default_offset_secs: Option<i32>,
+) -> Option<(String, Option<i32>, &str)> {
+    // Matches `YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|[+-]HH:?MM)?` before splitting on whitespace,
+    // preventing `HH:MM:SS` from leaking into hostname/user columns.
+    let bytes = line.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let is_date = bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        && (bytes[10] == b'T' || bytes[10] == b' ')
+        && bytes[11..13].iter().all(|b| b.is_ascii_digit())
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(|b| b.is_ascii_digit())
+        && bytes[16] == b':'
+        && bytes[17..19].iter().all(|b| b.is_ascii_digit());
+    if !is_date {
+        return None;
+    }
+
+    let mut end = 19;
+    // Optional fractional seconds (`.` or `,`)
+    if end < bytes.len() && (bytes[end] == b'.' || bytes[end] == b',') {
+        let frac_start = end + 1;
+        let mut f_end = frac_start;
+        while f_end < bytes.len() && bytes[f_end].is_ascii_digit() {
+            f_end += 1;
+        }
+        if f_end > frac_start {
+            end = f_end;
+        }
+    }
+    // Optional `Z` or `[+-]HH:MM` / `[+-]HHMM`
+    let mut explicit_offset = None;
+    if end < bytes.len() && (bytes[end] == b'Z' || bytes[end] == b'z') {
+        end += 1;
+        explicit_offset = Some(0);
+    } else if end + 5 <= bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+        let sign = if bytes[end] == b'+' { 1 } else { -1 };
+        let oh = std::str::from_utf8(&bytes[end + 1..end + 3])
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok());
+        let (om, adv) = if end + 6 <= bytes.len() && bytes[end + 3] == b':' {
+            (
+                std::str::from_utf8(&bytes[end + 4..end + 6])
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok()),
+                6,
+            )
+        } else {
+            (
+                std::str::from_utf8(&bytes[end + 3..end + 5])
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok()),
+                5,
+            )
+        };
+        if let (Some(h), Some(m)) = (oh, om) {
+            if h <= 23 && m <= 59 {
+                explicit_offset = Some(sign * (h * 3600 + m * 60));
+                end += adv;
+            }
+        }
+    }
+
+    let ts_raw = line[..end].replace(',', ".");
+    let rest = line[end..].trim_start();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&ts_raw) {
+        return Some((
+            dt.with_timezone(&Utc).to_rfc3339(),
+            Some(dt.offset().local_minus_utc()),
+            rest,
+        ));
+    }
+    let normalized_space = if ts_raw.len() >= 11 && ts_raw.as_bytes()[10] == b' ' {
+        let mut s = ts_raw.clone();
+        s.replace_range(10..11, "T");
+        s
+    } else {
+        ts_raw
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized_space) {
+        return Some((
+            dt.with_timezone(&Utc).to_rfc3339(),
+            Some(dt.offset().local_minus_utc()),
+            rest,
+        ));
+    }
+    let naive_str = &normalized_space[..normalized_space.len().min(29)];
+    let naive = NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S"))
+        .ok()?;
+    let utc = format_utc_from_naive(naive, explicit_offset.or(default_offset_secs));
+    Some((utc, explicit_offset, rest))
+}
+
+fn is_log_level_token(tok: &str) -> bool {
+    let clean = tok.trim_matches(|c| c == '[' || c == ']' || c == ':');
+    matches!(
+        clean.to_ascii_uppercase().as_str(),
+        "INFO" | "WARN" | "WARNING" | "ERROR" | "ERR" | "DEBUG" | "TRACE" | "NOTE" | "FATAL" | "CRITICAL"
+    )
+}
+
+fn extract_embedded_cloud_init_timestamp(line: &str) -> Option<String> {
+    if let Some(pos) = line.find(" at ") {
+        let candidate = line[pos + 4..].trim().trim_end_matches('.');
+        if let Ok(dt) = DateTime::parse_from_rfc2822(candidate) {
+            return Some(dt.with_timezone(&Utc).to_rfc3339());
+        }
+    }
+    None
+}
+
+fn classify_benign_noise(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    // High-signal safety allowlist: never hide security-relevant lines.
+    if lower.contains("sshd")
+        || lower.contains("su: ")
+        || lower.contains("useradd")
+        || lower.contains("adduser")
+        || lower.contains("usermod")
+        || lower.contains("passwd")
+        || lower.contains("crontab")
+        || lower.contains("salt-minion")
+        || lower.contains("salt-call")
+        || lower.contains("sentinelctl")
+        || lower.contains("netfilter_cfg")
+        || lower.contains("add_user")
+        || lower.contains("user_login")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || lower.contains("unauthorized")
+        || lower.contains("segfault")
+    {
+        return None;
+    }
+
+    // `sudo` / `dzdo` is always kept UNLESS it is the automated `sudo: suprvisr` heartbeat.
+    let is_suprvisr_sudo = lower.contains("sudo:") && lower.contains("suprvisr");
+    if (lower.contains("sudo") || lower.contains("dzdo")) && !is_suprvisr_sudo {
+        return None;
+    }
+
+    if lower.contains("completed ") && lower.contains(" remaining") {
+        return Some("progress:aws-s3-cp".to_string());
+    }
+    if is_suprvisr_sudo || lower.contains("supervisord") || lower.contains("sqswatcher") {
+        return Some("heartbeat:supervisord".to_string());
+    }
+    if (lower.contains("systemd:") || lower.contains("systemd-logind"))
+        && (lower.contains("started session ")
+            || lower.contains("created slice ")
+            || lower.contains("removed slice ")
+            || lower.contains("starting session ")
+            || lower.contains("stopping session ")
+            || lower.contains("starting user slice")
+            || lower.contains("session-c"))
+    {
+        return Some("session:systemd".to_string());
+    }
+    if (lower.contains("cron[") || lower.contains("crond["))
+        && (lower.contains("(root) cmd")
+            || lower.contains(") cmd (")
+            || lower.contains("pam_unix(cron:session)"))
+    {
+        return Some("heartbeat:cron".to_string());
+    }
+    None
+}
+
+fn parse_syslog_line_with_ctx(
+    line: &str,
+    ctx: &mut LogStreamContext,
+    fields: &mut HashMap<String, String>,
+) -> bool {
     fields.insert("raw_line".to_string(), line.to_string());
 
+    // 1. `.bash_history` `#<epoch>` lines pair with the immediately following command line.
+    if ctx.source_name.contains("bash_history") || ctx.source_name.contains("zsh_history") {
+        if let Some(after_hash) = line.strip_prefix('#') {
+            let trimmed_digits = after_hash.trim();
+            if (9..=13).contains(&trimmed_digits.len())
+                && trimmed_digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(val) = trimmed_digits.parse::<i64>() {
+                    ctx.pending_bash_epoch = Some(if trimmed_digits.len() == 13 {
+                        val / 1000
+                    } else {
+                        val
+                    });
+                    return false;
+                }
+            }
+        }
+        if let Some(ep) = ctx.pending_bash_epoch.take() {
+            if let Some(dt) = Utc.timestamp_opt(ep, 0).single() {
+                let ts = dt.to_rfc3339();
+                fields.insert("timestamp".to_string(), ts.clone());
+                ctx.last_seen_timestamp = Some(ts);
+            }
+        }
+        fields.insert("command".to_string(), line.to_string());
+        fields.insert("message".to_string(), line.to_string());
+        if let Some(first_tok) = line.split_whitespace().next() {
+            fields.insert("process".to_string(), first_tok.to_string());
+        }
+        if ctx.source_path_lower.contains("/root/") || ctx.source_path_lower.contains("\\root\\") {
+            fields.insert("user".to_string(), "root".to_string());
+        }
+        fields.insert("norm_platform".to_string(), "Linux".to_string());
+        fields.insert("norm_log_source".to_string(), "bash_history".to_string());
+        return true;
+    }
+
+    // 2. auditd (`msg=audit(<epoch>.<ms>:<id>)`)
+    if line.contains("msg=audit(") && parse_auditd_line(line, fields) {
+        if let Some(ts) = fields.get("timestamp") {
+            ctx.last_seen_timestamp = Some(ts.clone());
+        }
+        return true;
+    }
+
+    // 3. Salt minion (`YYYY-MM-DD HH:MM:SS,ms [module][LEVEL][PID] msg`)
+    if parse_salt_minion_line(line, ctx, fields) {
+        if let Some(ts) = fields.get("timestamp") {
+            ctx.last_seen_timestamp = Some(ts.clone());
+        }
+        return true;
+    }
+
+    // 4. Web server access logs (nginx / apache / tomcat)
+    if parse_web_access_line(line, fields) {
+        if let Some(ts) = fields.get("timestamp") {
+            ctx.last_seen_timestamp = Some(ts.clone());
+        }
+        return true;
+    }
+
+    // 5. ISO-8601 or split `YYYY-MM-DD HH:MM:SS` (`messages`, `amazon-ssm-agent`, `mysqld`, `errors.log`)
+    if let Some((utc_ts, explicit_off, rest)) =
+        try_parse_leading_iso_or_split_timestamp(line, ctx.default_offset_secs)
+    {
+        if ctx.default_offset_secs.is_none() {
+            if let Some(off) = explicit_off {
+                ctx.default_offset_secs = Some(off);
+            }
+        }
+        fields.insert("timestamp".to_string(), utc_ts.clone());
+        ctx.last_seen_timestamp = Some(utc_ts);
+
+        let mut tokens = rest.split_whitespace();
+        let first = tokens.next();
+        if let Some(tok) = first {
+            if is_log_level_token(tok) {
+                fields.insert("level".to_string(), tok.to_string());
+                fields.insert("message".to_string(), rest.to_string());
+            } else if tok.bytes().all(|b| b.is_ascii_digit()) {
+                // e.g. mysqld thread id followed by [Note]
+                fields.insert("pid".to_string(), tok.to_string());
+                fields.insert("message".to_string(), rest.to_string());
+            } else {
+                let remainder: Vec<&str> = tokens.collect();
+                if remainder.is_empty() {
+                    fields.insert("message".to_string(), rest.to_string());
+                } else {
+                    // Only treat `tok` as hostname for syslog-style `host proc: msg` lines
+                    let proc_cand = remainder[0];
+                    if proc_cand.ends_with(':') || proc_cand.contains('[') {
+                        fields.insert("hostname".to_string(), tok.to_string());
+                        fields.insert(
+                            "process".to_string(),
+                            proc_cand
+                                .trim_end_matches(':')
+                                .split('[')
+                                .next()
+                                .unwrap_or(proc_cand)
+                                .to_string(),
+                        );
+                        fields.insert("message".to_string(), remainder[1..].join(" "));
+                    } else {
+                        fields.insert("message".to_string(), rest.to_string());
+                    }
+                }
+            }
+        } else {
+            fields.insert("message".to_string(), rest.to_string());
+        }
+        return true;
+    }
+
+    // 6. RFC3164 Syslog (`Mon DD HH:MM:SS host proc[pid]: msg`)
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() >= 4 {
         let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         if months.contains(&parts[0]) && parts[2].contains(':') {
-            fields.insert("timestamp".to_string(), format!("{} {} {}", parts[0], parts[1], parts[2]));
+            let raw_ts = format!("{} {} {} {}", ctx.fallback_year, parts[0], parts[1], parts[2]);
+            let parsed_ts = NaiveDateTime::parse_from_str(&raw_ts, "%Y %b %e %H:%M:%S")
+                .or_else(|_| NaiveDateTime::parse_from_str(&raw_ts, "%Y %b %d %H:%M:%S"))
+                .map(|naive| format_utc_from_naive(naive, ctx.default_offset_secs))
+                .unwrap_or_else(|_| format!("{} {} {}", parts[0], parts[1], parts[2]));
+            fields.insert("timestamp".to_string(), parsed_ts.clone());
+            ctx.last_seen_timestamp = Some(parsed_ts);
             fields.insert("hostname".to_string(), parts[3].to_string());
-            let msg = parts[4..].join(" ");
-            fields.insert("message".to_string(), msg);
-            return;
-        }
-
-        if parts[0].contains('T') || parts[0].contains('-') {
-            fields.insert("timestamp".to_string(), parts[0].to_string());
-            fields.insert("hostname".to_string(), parts[1].to_string());
-            fields.insert("message".to_string(), parts[2..].join(" "));
-            return;
+            if let Some(proc_tok) = parts.get(4) {
+                fields.insert(
+                    "process".to_string(),
+                    proc_tok
+                        .trim_end_matches(':')
+                        .split('[')
+                        .next()
+                        .unwrap_or(proc_tok)
+                        .to_string(),
+                );
+                let msg = parts[5..].join(" ");
+                fields.insert("message".to_string(), msg);
+            } else {
+                fields.insert("message".to_string(), parts[4..].join(" "));
+            }
+            return true;
         }
     }
 
+    // 7. Untimestamped lines (e.g. `cloud-init-output.log`): carry forward last seen date header.
+    if let Some(embedded_ts) = extract_embedded_cloud_init_timestamp(line) {
+        ctx.last_seen_timestamp = Some(embedded_ts.clone());
+        fields.insert("timestamp".to_string(), embedded_ts);
+    } else if ctx.source_name.contains("cloud-init") {
+        if let Some(ref carried) = ctx.last_seen_timestamp {
+            fields.insert("timestamp".to_string(), carried.clone());
+        }
+    }
     fields.insert("message".to_string(), line.to_string());
+    true
+}
+
+#[allow(dead_code)]
+fn parse_syslog_line(line: &str, fields: &mut HashMap<String, String>) {
+    let mut ctx = LogStreamContext {
+        source_name: String::new(),
+        source_path_lower: String::new(),
+        default_offset_secs: None,
+        pending_bash_epoch: None,
+        last_seen_timestamp: None,
+        fallback_year: Utc::now().year(),
+    };
+    let _ = parse_syslog_line_with_ctx(line, &mut ctx, fields);
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1013,4 +2026,169 @@ pub fn compute_log_analytics_summary(conn: &Connection) -> Result<LogAnalyticsSu
         hourly_distribution,
         top_users,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn parses_auditd_salt_bash_web_split_timestamp_and_noise() {
+        // 1. auditd
+        let mut ctx = LogStreamContext {
+            source_name: "audit.log-20261201.xz".into(),
+            source_path_lower: "/var/log/audit/audit.log-20261201.xz".into(),
+            default_offset_secs: Some(3600),
+            pending_bash_epoch: None,
+            last_seen_timestamp: None,
+            fallback_year: 2026,
+        };
+        let mut f = HashMap::new();
+        assert!(parse_syslog_line_with_ctx(
+            "type=NETFILTER_CFG msg=audit(1796077670.819:401): table=filter family=2 entries=1 op=register",
+            &mut ctx,
+            &mut f,
+        ));
+        assert_eq!(f.get("norm_log_source").map(String::as_str), Some("auditd"));
+        assert_eq!(f.get("norm_platform").map(String::as_str), Some("Linux"));
+        assert!(f.get("timestamp").unwrap().starts_with("2026-11-30T22:27:50.819"));
+
+        // 2. salt-minion with +01:00 host timezone -> UTC
+        let mut f_salt = HashMap::new();
+        ctx.source_name = "minion-20261201.xz".into();
+        assert!(parse_syslog_line_with_ctx(
+            "2026-11-30 14:22:01,123 [salt.minion][INFO    ][1234] Executing command 'cmd.run'",
+            &mut ctx,
+            &mut f_salt,
+        ));
+        assert_eq!(f_salt.get("timestamp").map(String::as_str), Some("2026-11-30T13:22:01.123+00:00"));
+        assert_eq!(f_salt.get("norm_log_source").map(String::as_str), Some("salt-minion"));
+        assert!(f_salt.contains_key("command"));
+
+        // 3. .bash_history #<epoch> pairing
+        ctx.source_name = ".bash_history".into();
+        ctx.source_path_lower = "/root/.bash_history".into();
+        let mut f_ep = HashMap::new();
+        assert!(!parse_syslog_line_with_ctx("#1796077670", &mut ctx, &mut f_ep));
+        let mut f_cmd = HashMap::new();
+        assert!(parse_syslog_line_with_ctx("useradd -m backdoor", &mut ctx, &mut f_cmd));
+        assert_eq!(f_cmd.get("user").map(String::as_str), Some("root"));
+        assert_eq!(f_cmd.get("command").map(String::as_str), Some("useradd -m backdoor"));
+        assert_eq!(f_cmd.get("norm_log_source").map(String::as_str), Some("bash_history"));
+        assert!(f_cmd.get("timestamp").unwrap().starts_with("2026-11-30T22:27:50"));
+
+        // 4. Web access log
+        ctx.source_name = "access.log".into();
+        let mut f_web = HashMap::new();
+        assert!(parse_syslog_line_with_ctx(
+            "203.0.113.5 - - [30/Nov/2026:14:22:01 +0100] \"GET /../../etc/passwd HTTP/1.1\" 200 512 \"-\" \"curl/8.0\"",
+            &mut ctx,
+            &mut f_web,
+        ));
+        assert_eq!(f_web.get("ip").map(String::as_str), Some("203.0.113.5"));
+        assert_eq!(f_web.get("timestamp").map(String::as_str), Some("2026-11-30T13:22:01+00:00"));
+        assert_eq!(f_web.get("norm_platform").map(String::as_str), Some("Web"));
+
+        // 5. Split timestamp (`amazon-ssm-agent` / `mysqld`) must NOT leak HH:MM:SS into hostname
+        ctx.source_name = "amazon-ssm-agent.log".into();
+        let mut f_ssm = HashMap::new();
+        assert!(parse_syslog_line_with_ctx(
+            "2026-11-30 14:22:01 INFO [ssm-agent-worker] Starting plugin",
+            &mut ctx,
+            &mut f_ssm,
+        ));
+        assert_eq!(f_ssm.get("timestamp").map(String::as_str), Some("2026-11-30T13:22:01+00:00"));
+        assert!(!f_ssm.contains_key("hostname"), "HH:MM:SS or INFO must not become hostname");
+
+        // 6. Benign noise vs security signal
+        assert_eq!(
+            classify_benign_noise("Dec  1 00:00:01 host sudo:   suprvisr : TTY=unknown ; PWD=/ ; USER=root ; COMMAND=/bin/true"),
+            Some("heartbeat:supervisord".to_string())
+        );
+        assert_eq!(
+            classify_benign_noise("Dec  1 00:00:02 host CRON[123]: (root) CMD (/usr/bin/check)"),
+            Some("heartbeat:cron".to_string())
+        );
+        assert_eq!(
+            classify_benign_noise("Completed 1.0 MiB/10.0 MiB (500 KiB/s) with 1 file(s) remaining"),
+            Some("progress:aws-s3-cp".to_string())
+        );
+        assert_eq!(
+            classify_benign_noise("Dec  1 00:00:03 host sshd[456]: Accepted publickey for root from 1.2.3.4"),
+            None
+        );
+        assert_eq!(
+            classify_benign_noise("Dec  1 00:00:04 host sudo:   alice : TTY=pts/0 ; COMMAND=/bin/bash"),
+            None
+        );
+        assert_eq!(
+            classify_benign_noise("Dec  1 00:00:05 host CRON[789]: ERROR failed to open"),
+            None
+        );
+    }
+
+    #[test]
+    fn streams_bz2_gz_and_zip_logs_on_the_fly() {
+        let tmp = std::env::temp_dir().join("log_parser_compression_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let sample = "2026-11-30T13:00:00Z web1 sshd[10]: Accepted publickey for root\n";
+
+        // .gz
+        let gz_path = tmp.join("messages-20261201.gz");
+        {
+            let mut enc = flate2::write::GzEncoder::new(
+                File::create(&gz_path).unwrap(),
+                flate2::Compression::fast(),
+            );
+            enc.write_all(sample.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(detect_format(&gz_path).unwrap(), UniversalFormat::CompressedSyslog);
+        let mut s_gz = String::new();
+        open_path_decompressed_reader(&gz_path)
+            .unwrap()
+            .read_to_string(&mut s_gz)
+            .unwrap();
+        assert_eq!(s_gz, sample);
+
+        // .bz2
+        let bz_path = tmp.join("audit.log.2.bz2");
+        {
+            let mut enc = bzip2::write::BzEncoder::new(
+                File::create(&bz_path).unwrap(),
+                bzip2::Compression::fast(),
+            );
+            enc.write_all(sample.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(detect_format(&bz_path).unwrap(), UniversalFormat::CompressedSyslog);
+        let mut s_bz = String::new();
+        open_path_decompressed_reader(&bz_path)
+            .unwrap()
+            .read_to_string(&mut s_bz)
+            .unwrap();
+        assert_eq!(s_bz, sample);
+
+        // .zip
+        let zip_path = tmp.join("triage.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("var/log/messages", opts).unwrap();
+            zw.write_all(sample.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(detect_format(&zip_path).unwrap(), UniversalFormat::CompressedSyslog);
+        let mut s_zip = String::new();
+        open_path_decompressed_reader(&zip_path)
+            .unwrap()
+            .read_to_string(&mut s_zip)
+            .unwrap();
+        assert_eq!(s_zip, sample);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

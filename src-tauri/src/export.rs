@@ -8,7 +8,7 @@ use rust_xlsxwriter::Workbook;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -469,12 +469,148 @@ pub fn export_xlsx_normalized_time_guarded(
     )
 }
 
+const LARGE_TIMELINE_CSV_THRESHOLD: usize = 50_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedExportSummary {
     pub sheets_written: Vec<String>,
     pub total_events: usize,
     pub dest_path: String,
+    #[serde(default)]
+    pub exported_as_csv: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn write_csv_cell<W: std::io::Write>(w: &mut W, value: &str) -> std::io::Result<()> {
+    let safe = crate::report::excel_safe_string(value);
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        w.write_all(b"\"")?;
+        for ch in safe.chars() {
+            if ch == '"' {
+                w.write_all(b"\"\"")?;
+            } else {
+                write!(w, "{ch}")?;
+            }
+        }
+        w.write_all(b"\"")
+    } else {
+        w.write_all(safe.as_bytes())
+    }
+}
+
+fn export_unified_timeline_csv(
+    events: &[crate::intel::analyst::CorrelatedTimelineEvent],
+    dest_path: &Path,
+) -> Result<UnifiedExportSummary> {
+    let csv_path = if dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+    {
+        dest_path.to_path_buf()
+    } else {
+        dest_path.with_extension("csv")
+    };
+
+    atomic_export_guarded(
+        &csv_path,
+        |temp_path| {
+            let file = File::create(temp_path)?;
+            let mut w = BufWriter::with_capacity(256 * 1024, file);
+            w.write_all(&[0xEF, 0xBB, 0xBF])?;
+
+            let mut custom_field_names: Vec<String> = Vec::new();
+            let mut seen_cf = HashSet::new();
+            for ev in events {
+                for k in ev.raw_fields.keys() {
+                    if seen_cf.insert(k.clone()) {
+                        custom_field_names.push(k.clone());
+                    }
+                }
+            }
+
+            let headers = [
+                "#",
+                "Source File",
+                "File Path",
+                "Source Row",
+                "Timestamp (UTC)",
+                "Epoch (ms)",
+                "User / Identity",
+                "Host / IP",
+                "Operation / Action",
+                "Details / Parameters",
+                "MITRE / Threat Tags",
+                "Platform",
+                "Log Source",
+            ];
+            for (i, h) in headers.iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                write_csv_cell(&mut w, h)?;
+            }
+            for cf in &custom_field_names {
+                w.write_all(b",")?;
+                write_csv_cell(&mut w, cf)?;
+            }
+            w.write_all(b"\r\n")?;
+
+            for (row_idx, ev) in events.iter().enumerate() {
+                let num_str = (row_idx + 1).to_string();
+                let row_str = ev.row_num.to_string();
+                let epoch_str = ev.epoch_ms.map(|e| e.to_string()).unwrap_or_default();
+                let tags_str = ev.mitre_tags.join("; ");
+                let fixed = [
+                    num_str.as_str(),
+                    ev.file_name.as_str(),
+                    ev.path.as_str(),
+                    row_str.as_str(),
+                    ev.utc_text.as_deref().unwrap_or(""),
+                    epoch_str.as_str(),
+                    ev.user.as_deref().unwrap_or(""),
+                    ev.host.as_deref().unwrap_or(""),
+                    ev.action.as_deref().unwrap_or(""),
+                    ev.details.as_deref().unwrap_or(""),
+                    tags_str.as_str(),
+                    ev.platform.as_deref().unwrap_or(""),
+                    ev.log_source.as_deref().unwrap_or(""),
+                ];
+                for (i, cell) in fixed.iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",")?;
+                    }
+                    write_csv_cell(&mut w, cell)?;
+                }
+                for cf in &custom_field_names {
+                    w.write_all(b",")?;
+                    let val = ev.raw_fields.get(cf).map(|s| s.as_str()).unwrap_or("");
+                    write_csv_cell(&mut w, val)?;
+                }
+                w.write_all(b"\r\n")?;
+            }
+            w.flush()?;
+            Ok(ExportSummary {
+                row_count: events.len() as i64,
+            })
+        },
+        publish_completed_export,
+    )?;
+
+    Ok(UnifiedExportSummary {
+        sheets_written: vec!["CSV Timeline (>50,000 rows)".to_string()],
+        total_events: events.len(),
+        dest_path: csv_path.to_string_lossy().to_string(),
+        exported_as_csv: true,
+        note: Some(format!(
+            "Exported {} events (> {} Excel threshold) as streaming UTF-8 BOM CSV to {}",
+            events.len(),
+            LARGE_TIMELINE_CSV_THRESHOLD,
+            csv_path.display()
+        )),
+    })
 }
 
 pub fn export_unified_multisheet_xlsx(
@@ -484,6 +620,9 @@ pub fn export_unified_multisheet_xlsx(
 ) -> Result<UnifiedExportSummary> {
     if events.is_empty() {
         anyhow::bail!("no events to export");
+    }
+    if events.len() > LARGE_TIMELINE_CSV_THRESHOLD {
+        return export_unified_timeline_csv(events, dest_path);
     }
 
     let mut sheets_written = Vec::new();
@@ -514,6 +653,8 @@ pub fn export_unified_multisheet_xlsx(
                 "Operation / Action",
                 "Details / Parameters",
                 "MITRE / Threat Tags",
+                "Platform",
+                "Log Source",
             ];
 
             for (col_idx, header) in timeline_headers.iter().enumerate() {
@@ -531,7 +672,7 @@ pub fn export_unified_multisheet_xlsx(
             }
 
             for (cf_idx, cf_name) in custom_field_names.iter().enumerate() {
-                let col = 11 + cf_idx;
+                let col = 13 + cf_idx;
                 if col < 16_384 {
                     timeline_sheet.write_string(0, col as u16, cf_name)?;
                 }
@@ -588,9 +729,19 @@ pub fn export_unified_multisheet_xlsx(
                     10,
                     crate::report::excel_safe_string(&tags_str).as_ref(),
                 )?;
+                timeline_sheet.write_string(
+                    excel_row,
+                    11,
+                    crate::report::excel_safe_string(ev.platform.as_deref().unwrap_or("")).as_ref(),
+                )?;
+                timeline_sheet.write_string(
+                    excel_row,
+                    12,
+                    crate::report::excel_safe_string(ev.log_source.as_deref().unwrap_or("")).as_ref(),
+                )?;
 
                 for (cf_idx, cf_name) in custom_field_names.iter().enumerate() {
-                    let col = 11 + cf_idx;
+                    let col = 13 + cf_idx;
                     if col < 16_384 {
                         let val = ev.raw_fields.get(cf_name).map(|s| s.as_str()).unwrap_or("");
                         timeline_sheet.write_string(
@@ -614,6 +765,8 @@ pub fn export_unified_multisheet_xlsx(
             timeline_sheet.set_column_width(8, 35)?;
             timeline_sheet.set_column_width(9, 45)?;
             timeline_sheet.set_column_width(10, 35)?;
+            timeline_sheet.set_column_width(11, 14)?;
+            timeline_sheet.set_column_width(12, 18)?;
 
             // 2. Group events by participating file
             let mut participating_files: Vec<(String, String)> = Vec::new();
@@ -827,6 +980,8 @@ pub fn export_unified_multisheet_xlsx(
         sheets_written,
         total_events: events.len(),
         dest_path: dest_path.display().to_string(),
+        exported_as_csv: false,
+        note: None,
     })
 }
 
@@ -1387,6 +1542,8 @@ mod tests {
                 details: Some("[200 OK] | method=POST | path=/api/login".to_string()),
                 mitre_tags: vec!["T1078 Valid Accounts".to_string()],
                 raw_fields: std::collections::HashMap::new(),
+                platform: Some("Azure/M365".to_string()),
+                log_source: Some("entra-m365".to_string()),
             },
             CorrelatedTimelineEvent {
                 file_name: "network_flow.csv".to_string(),
@@ -1400,6 +1557,8 @@ mod tests {
                 details: Some("query=rule=forward&dest=ext".to_string()),
                 mitre_tags: vec!["T1114.003 Email Forwarding".to_string()],
                 raw_fields: std::collections::HashMap::new(),
+                platform: Some("Linux".to_string()),
+                log_source: Some("syslog".to_string()),
             },
         ];
 
@@ -1451,6 +1610,51 @@ mod tests {
         assert_eq!(f2_rows[1][0].to_string(), "25");
         assert_eq!(f2_rows[1][1].to_string(), "10.0.0.1");
         assert_eq!(f2_rows[1][2].to_string(), "ForwardRule");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_export_unified_switches_to_bom_csv_above_50k_rows() {
+        use crate::intel::analyst::CorrelatedTimelineEvent;
+        let temp_dir = std::env::temp_dir().join(format!("lp_csv_50k_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let base = CorrelatedTimelineEvent {
+            file_name: "messages".to_string(),
+            path: "/var/log/messages".to_string(),
+            row_num: 1,
+            epoch_ms: Some(1_796_000_000_000),
+            utc_text: Some("2026-11-30T10:00:00Z".to_string()),
+            user: Some("root".to_string()),
+            host: Some("web1".to_string()),
+            action: Some("sshd".to_string()),
+            details: Some("Accepted publickey".to_string()),
+            mitre_tags: vec![],
+            raw_fields: std::collections::HashMap::new(),
+            platform: Some("Linux".to_string()),
+            log_source: Some("syslog".to_string()),
+        };
+        let events: Vec<CorrelatedTimelineEvent> = (1..=50_001)
+            .map(|i| {
+                let mut e = base.clone();
+                e.row_num = i;
+                e
+            })
+            .collect();
+
+        let dest_xlsx = temp_dir.join("hunted_timeline.xlsx");
+        let summary = export_unified_multisheet_xlsx(&[], &events, &dest_xlsx).unwrap();
+        assert!(summary.exported_as_csv);
+        assert!(summary.dest_path.ends_with(".csv"));
+        assert!(summary.note.as_deref().unwrap_or("").contains("50001"));
+
+        let bytes = std::fs::read(&summary.dest_path).unwrap();
+        assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "CSV must start with UTF-8 BOM");
+        let text = String::from_utf8_lossy(&bytes[3..]);
+        assert!(text.lines().next().unwrap().contains("Platform,Log Source"));
+        assert_eq!(text.lines().count(), 50_002);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

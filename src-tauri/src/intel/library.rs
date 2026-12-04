@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 static BUILTIN_LIBRARY_PATH: OnceLock<PathBuf> = OnceLock::new();
 const BUILTIN_LIBRARY_SHA256: &str =
-    "3a2164e918aa61f0bacfe3ed909ac153198b3c04761454cf9caf004a91cde7e4";
+    "370aeafb8a69ec82b6ea65bd4cd419ab5750b46c9994fcd723c9b65f452ad3e9";
 
 static BUILTIN_BEC_LIBRARY_PATH: OnceLock<PathBuf> = OnceLock::new();
 const BUILTIN_BEC_LIBRARY_SHA256: &str =

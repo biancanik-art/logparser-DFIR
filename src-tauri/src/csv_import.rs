@@ -1,7 +1,7 @@
 use crate::db::{self, ColumnMeta};
 pub use crate::header_utils::{generate_synthetic_columns, is_likely_header_row, sanitize_headers};
 use anyhow::{Context, Result};
-use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 pub struct ImportResult {
@@ -12,13 +12,18 @@ pub struct ImportResult {
 
 const BATCH_SIZE: u64 = 5000;
 
-fn csv_reader(path: &Path, delimiter: u8) -> Result<csv::Reader<File>> {
+fn csv_reader_from_read<R: Read>(reader: R, delimiter: u8) -> csv::Reader<R> {
     csv::ReaderBuilder::new()
         .flexible(true)
         .has_headers(false)
         .delimiter(delimiter)
-        .from_path(path)
-        .with_context(|| format!("opening CSV {}", path.display()))
+        .from_reader(reader)
+}
+
+fn open_csv_reader(path: &Path, delimiter: u8) -> Result<csv::Reader<Box<dyn Read>>> {
+    let reader = crate::universal_import::open_path_decompressed_reader(path)
+        .with_context(|| format!("opening CSV {}", path.display()))?;
+    Ok(csv_reader_from_read(reader, delimiter))
 }
 
 /// Decodes a CSV field lossily. Exports from Windows tooling are often Windows-1252 encoded;
@@ -34,7 +39,7 @@ fn count_csv_rows_and_detect_header(
     source_path: &Path,
     delimiter: u8,
 ) -> Result<(u64, bool, Vec<String>)> {
-    let mut reader = csv_reader(source_path, delimiter)?;
+    let mut reader = open_csv_reader(source_path, delimiter)?;
     let mut records = reader.byte_records();
     let first = match records.next() {
         Some(Ok(rec)) => rec,
@@ -110,7 +115,7 @@ pub fn import_delimited_into_db(
         placeholders.join(", ")
     );
 
-    let mut reader = csv_reader(source_path, delimiter)?;
+    let mut reader = open_csv_reader(source_path, delimiter)?;
     let mut records = reader.byte_records().peekable();
     if is_header {
         // Skip header record so it is not inserted as data

@@ -2118,6 +2118,14 @@ pub struct FolderScanSummary {
 
 pub fn is_forensic_evidence_file(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
+    // Explicit shell history dotfiles must be accepted before rejecting hidden dotfiles.
+    if lower == ".bash_history"
+        || lower == ".zsh_history"
+        || lower.ends_with(".bash_history")
+        || lower.ends_with(".zsh_history")
+    {
+        return true;
+    }
     if lower.starts_with('.')
         || lower.ends_with(".tmp")
         || lower.ends_with(".lock")
@@ -2128,12 +2136,11 @@ pub fn is_forensic_evidence_file(file_name: &str) -> bool {
     {
         return false;
     }
-    // Gzip compressed logs (including multi-part logs)
-    if lower.ends_with(".jsonl.gz")
-        || lower.ends_with(".json.gz")
-        || lower.ends_with(".log.gz")
-        || lower.ends_with(".txt.gz")
-        || lower.ends_with(".gz")
+    // Compressed logs & triage archives (.gz, .xz, .bz2, .zip)
+    if lower.ends_with(".gz")
+        || lower.ends_with(".xz")
+        || lower.ends_with(".bz2")
+        || lower.ends_with(".zip")
     {
         return true;
     }
@@ -2149,14 +2156,36 @@ pub fn is_forensic_evidence_file(file_name: &str) -> bool {
     if lower.ends_with(".csv") || lower.ends_with(".tsv") || lower.ends_with(".tab") {
         return true;
     }
-    // System / plain text logs
+    // System / plain text logs (including extensionless Linux logs)
     if lower.ends_with(".log")
         || lower.ends_with(".syslog")
         || lower.ends_with(".txt")
         || lower.ends_with(".xml")
         || lower == "syslog"
         || lower == "messages"
+        || lower == "secure"
         || lower == "auth.log"
+        || lower == "cron"
+        || lower == "maillog"
+        || lower == "dmesg"
+        || lower == "boot.log"
+        || lower == "minion"
+        || lower == "bash_history"
+    {
+        return true;
+    }
+    // Date-rotated Linux logs: messages-20261201, audit.log-20261201, minion-20261201, secure-20261201
+    if lower.starts_with("messages-")
+        || lower.starts_with("secure-")
+        || lower.starts_with("cron-")
+        || lower.starts_with("maillog-")
+        || lower.starts_with("minion-")
+        || lower.starts_with("audit.log-")
+        || lower.starts_with("access.log-")
+        || lower.starts_with("error.log-")
+        || lower.starts_with("mysqld.log-")
+        || lower.starts_with("amazon-ssm-agent.log-")
+        || lower.contains(".log-")
     {
         return true;
     }
@@ -2169,7 +2198,7 @@ pub fn is_forensic_evidence_file(file_name: &str) -> bool {
     {
         return true;
     }
-    // Rotated plain-text logs: auth.log.1, syslog.2, messages.3, app.txt.10
+    // Rotated plain-text logs: auth.log.1, syslog.2, messages.3, audit.log.1, minion.1
     if let Some((stem, last)) = lower.rsplit_once('.') {
         if !last.is_empty()
             && last.chars().all(|c| c.is_ascii_digit())
@@ -2177,7 +2206,10 @@ pub fn is_forensic_evidence_file(file_name: &str) -> bool {
                 || stem.ends_with(".txt")
                 || stem == "syslog"
                 || stem == "messages"
-                || stem == "secure")
+                || stem == "secure"
+                || stem == "cron"
+                || stem == "maillog"
+                || stem == "minion")
         {
             return true;
         }
@@ -2224,7 +2256,11 @@ pub fn scan_dir_recursive(
                         .and_then(|e| e.to_str())
                         .unwrap_or("")
                         .to_string();
-                    let is_compressed = fname.to_ascii_lowercase().ends_with(".gz");
+                    let lower_fname = fname.to_ascii_lowercase();
+                    let is_compressed = lower_fname.ends_with(".gz")
+                        || lower_fname.ends_with(".xz")
+                        || lower_fname.ends_with(".bz2")
+                        || lower_fname.ends_with(".zip");
                     discovered.push(DiscoveredEvidenceFile {
                         path: path.to_string_lossy().to_string(),
                         name: fname.to_string(),
@@ -3428,15 +3464,24 @@ pub async fn get_unified_batch_events(
     from_epoch_ms: Option<i64>,
     to_epoch_ms: Option<i64>,
     max_events: Option<usize>,
+    include_access_time: Option<bool>,
+    fse_high_risk_only: Option<bool>,
+    hide_benign_noise: Option<bool>,
 ) -> Result<Vec<analyst::CorrelatedTimelineEvent>, String> {
     let cap = max_events.or(Some(analyst::MAX_IPC_TIMELINE_EVENTS));
+    let opts = analyst::TimelineFilterOptions {
+        include_access_time: include_access_time.unwrap_or(false),
+        fse_high_risk_only: fse_high_risk_only.unwrap_or(false),
+        hide_benign_noise: hide_benign_noise.unwrap_or(true),
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(analyst::extract_unified_events_for_indicators_windowed(
+        Ok(analyst::extract_unified_events_for_indicators_windowed_with_options(
             &files,
             &indicators,
             from_epoch_ms,
             to_epoch_ms,
             cap,
+            &opts,
         )
         .events)
     })
@@ -3451,15 +3496,24 @@ pub async fn get_unified_batch_events_windowed(
     from_epoch_ms: Option<i64>,
     to_epoch_ms: Option<i64>,
     max_events: Option<usize>,
+    include_access_time: Option<bool>,
+    fse_high_risk_only: Option<bool>,
+    hide_benign_noise: Option<bool>,
 ) -> Result<analyst::WindowedTimelineBatch, String> {
     let cap = max_events.or(Some(analyst::MAX_IPC_TIMELINE_EVENTS));
+    let opts = analyst::TimelineFilterOptions {
+        include_access_time: include_access_time.unwrap_or(false),
+        fse_high_risk_only: fse_high_risk_only.unwrap_or(false),
+        hide_benign_noise: hide_benign_noise.unwrap_or(true),
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(analyst::extract_unified_events_for_indicators_windowed(
+        Ok(analyst::extract_unified_events_for_indicators_windowed_with_options(
             &files,
             &indicators,
             from_epoch_ms,
             to_epoch_ms,
             cap,
+            &opts,
         ))
     })
     .await
@@ -3483,19 +3537,28 @@ pub async fn export_unified_multisheet_xlsx(
     indicators: Option<Vec<String>>,
     from_epoch_ms: Option<i64>,
     to_epoch_ms: Option<i64>,
+    include_access_time: Option<bool>,
+    fse_high_risk_only: Option<bool>,
+    hide_benign_noise: Option<bool>,
 ) -> Result<export::UnifiedExportSummary, String> {
+    let opts = analyst::TimelineFilterOptions {
+        include_access_time: include_access_time.unwrap_or(false),
+        fse_high_risk_only: fse_high_risk_only.unwrap_or(false),
+        hide_benign_noise: hide_benign_noise.unwrap_or(true),
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let path = std::path::PathBuf::from(&dest_path);
         let resolved_events = match events {
             Some(ev) if !ev.is_empty() => ev,
             _ => {
                 let inds = indicators.unwrap_or_default();
-                analyst::extract_unified_events_for_indicators_windowed(
+                analyst::extract_unified_events_for_indicators_windowed_with_options(
                     &files,
                     &inds,
                     from_epoch_ms,
                     to_epoch_ms,
                     None,
+                    &opts,
                 )
                 .events
             }
@@ -4186,6 +4249,7 @@ pub fn get_intel_events_across_files_internal(
         truncated,
         max_events: effective_cap,
         scanned_files,
+        hidden_noise_count: 0,
     })
 }
 
@@ -4639,9 +4703,17 @@ pub async fn export_forensic_workbook(
     indicators: Option<Vec<String>>,
     from_epoch_ms: Option<i64>,
     to_epoch_ms: Option<i64>,
+    include_access_time: Option<bool>,
+    fse_high_risk_only: Option<bool>,
+    hide_benign_noise: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let targets = files.unwrap_or_default();
+    let opts = analyst::TimelineFilterOptions {
+        include_access_time: include_access_time.unwrap_or(false),
+        fse_high_risk_only: fse_high_risk_only.unwrap_or(false),
+        hide_benign_noise: hide_benign_noise.unwrap_or(true),
+    };
     if !targets.is_empty() {
         tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
             let resolved_events = match events {
@@ -4651,12 +4723,13 @@ pub async fn export_forensic_workbook(
                     || to_epoch_ms.is_some() =>
                 {
                     let inds = indicators.unwrap_or_default();
-                    let batch = analyst::extract_unified_events_for_indicators_windowed(
+                    let batch = analyst::extract_unified_events_for_indicators_windowed_with_options(
                         &targets,
                         &inds,
                         from_epoch_ms,
                         to_epoch_ms,
                         None,
+                        &opts,
                     );
                     if batch.events.is_empty() {
                         None
@@ -4678,7 +4751,9 @@ pub async fn export_forensic_workbook(
             Ok(serde_json::json!({
                 "xlsxPath": res.xlsx_path,
                 "csvTimelinePath": res.csv_timeline_path,
-                "totalExported": res.total_exported_records
+                "totalExported": res.total_exported_records,
+                "timelineOffloadedToCsv": res.timeline_offloaded_to_csv,
+                "note": res.note
             }))
         })
         .await
@@ -4697,7 +4772,9 @@ pub async fn export_forensic_workbook(
             Ok(serde_json::json!({
                 "xlsxPath": res.xlsx_path,
                 "csvTimelinePath": res.csv_timeline_path,
-                "totalExported": res.total_exported_records
+                "totalExported": res.total_exported_records,
+                "timelineOffloadedToCsv": res.timeline_offloaded_to_csv,
+                "note": res.note
             }))
         })
         .await

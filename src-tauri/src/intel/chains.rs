@@ -9,14 +9,16 @@ use std::collections::HashMap;
 const CHAIN_WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
 const CROSS_FILE_ENTITY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const CROSS_FILE_ARTIFACT_WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
-/// A chain must progress across at least this many distinct tactics; one or two tactics on a
-/// host is ordinary keyword noise, three is a story.
+/// A chain normally progresses across at least 3 distinct tactics, or 2 tactics when a
+/// high-confidence signal (`score >= 70`) is present so targeted 2-stage intrusions aren't dropped.
 const MIN_CHAIN_TACTICS: usize = 3;
-const MAX_CHAIN_EVENTS: i64 = 200_000;
-const MAX_CROSS_FILE_EVENTS_PER_TACTIC: usize = 500;
+const MIN_HIGH_SCORE_CHAIN_TACTICS: usize = 2;
+const HIGH_SCORE_CHAIN_THRESHOLD: i64 = 70;
+const MAX_CHAIN_EVENTS: i64 = 500_000;
+const MAX_CROSS_FILE_EVENTS_PER_TACTIC: usize = 5000;
 const MAX_SAMPLE_ROWS: usize = 1000;
 const MAX_TECHNIQUE_NAMES: usize = 8;
-const MAX_PUBLISHED_CHAINS: usize = 200;
+const MAX_PUBLISHED_CHAINS: usize = 2000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +34,8 @@ pub struct IntelChainSummary {
     pub chain_id: i64,
     pub host: Option<String>,
     pub user: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
     pub start_epoch_ms: Option<i64>,
     pub end_epoch_ms: Option<i64>,
     pub first_row: i64,
@@ -58,6 +62,7 @@ pub struct CrossFileChainEvent {
     pub row_num: i64,
     pub host: Option<String>,
     pub user: Option<String>,
+    pub platform: Option<String>,
     pub epoch_ms: Option<i64>,
     pub tactic_id: String,
     pub tactic_name: String,
@@ -70,6 +75,7 @@ struct ChainEvent {
     row_num: i64,
     host: Option<String>,
     user: Option<String>,
+    platform: Option<String>,
     epoch_ms: Option<i64>,
     tactic_id: String,
     tactic_name: String,
@@ -86,6 +92,7 @@ struct ChainEvent {
 pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelChainSummary>> {
     let host_column = detect_host_column(conn)?;
     let user_column = detect_user_column(conn)?;
+    let platform_column = detect_platform_column(conn)?;
     // Only treat _row_time as active when the table exists AND actually holds parsed rows.
     // An empty _row_time table (e.g. left behind by a failed/interrupted normalization) must
     // not cause every matched event to be discarded as unparseable.
@@ -105,6 +112,10 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
         Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
         None => ", NULL".to_string(),
     };
+    let platform_select = match &platform_column {
+        Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
+        None => ", NULL".to_string(),
+    };
     let (time_select, time_join) = if has_row_time {
         (
             ", t.epoch_ms".to_string(),
@@ -115,7 +126,7 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
     };
     let sql = format!(
         "SELECT m.row_num, m.tactic_id, m.tactic_name, m.technique_name, MAX(m.score)
-                {host_select}{user_select}{time_select}
+                {host_select}{user_select}{time_select}{platform_select}
          FROM {match_table} m
          JOIN rows r ON r.row_num = m.row_num
          {time_join}
@@ -144,6 +155,10 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty()),
                 epoch_ms: row.get(7)?,
+                platform: row
+                    .get::<_, Option<String>>(8)?
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty()),
             });
         }
     }
@@ -232,7 +247,12 @@ fn build_chain(window: &[ChainEvent]) -> Option<IntelChainSummary> {
         }
         max_score = max_score.max(event.score);
     }
-    if seen_tactics.len() < MIN_CHAIN_TACTICS {
+    let min_tactics = if max_score >= HIGH_SCORE_CHAIN_THRESHOLD {
+        MIN_HIGH_SCORE_CHAIN_TACTICS
+    } else {
+        MIN_CHAIN_TACTICS
+    };
+    if seen_tactics.len() < min_tactics {
         return None;
     }
 
@@ -244,8 +264,9 @@ fn build_chain(window: &[ChainEvent]) -> Option<IntelChainSummary> {
 
     Some(IntelChainSummary {
         chain_id: 0,
-        host: window[0].host.clone(),
-        user: window[0].user.clone(),
+        host: window.iter().find_map(|event| event.host.clone()),
+        user: window.iter().find_map(|event| event.user.clone()),
+        platform: window.iter().find_map(|event| event.platform.clone()),
         start_epoch_ms: window.iter().filter_map(|event| event.epoch_ms).min(),
         end_epoch_ms: window.iter().filter_map(|event| event.epoch_ms).max(),
         first_row: distinct_rows.first().copied().unwrap_or(0),
@@ -268,19 +289,21 @@ fn build_chain(window: &[ChainEvent]) -> Option<IntelChainSummary> {
 /// transaction that publishes `_intel_match`, so readers never see matches and chains from
 /// different scans.
 pub fn publish_chains(conn: &Connection, chains: &[IntelChainSummary]) -> Result<()> {
+    ensure_intel_chain_platform_column(conn)?;
     conn.execute("DELETE FROM _intel_chain", [])?;
     let mut stmt = conn.prepare(
         "INSERT INTO _intel_chain (
-            chain_id, host, user, start_epoch_ms, end_epoch_ms, first_row, last_row,
+            chain_id, host, user, platform, start_epoch_ms, end_epoch_ms, first_row, last_row,
             tactic_count, event_count, row_count, score,
             tactic_names, technique_names, sample_rows
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
     for chain in chains {
         stmt.execute(rusqlite::params![
             chain.chain_id,
             chain.host,
             chain.user,
+            chain.platform,
             chain.start_epoch_ms,
             chain.end_epoch_ms,
             chain.first_row,
@@ -303,29 +326,33 @@ pub fn load_published_chains(conn: &Connection) -> Result<Vec<IntelChainSummary>
     if !table_exists(conn, "_intel_chain")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT chain_id, host, user, start_epoch_ms, end_epoch_ms, first_row, last_row,
+    let has_platform = table_has_column(conn, "_intel_chain", "platform")?;
+    let platform_col = if has_platform { "platform" } else { "NULL" };
+    let sql = format!(
+        "SELECT chain_id, host, user, {platform_col}, start_epoch_ms, end_epoch_ms, first_row, last_row,
                 tactic_count, event_count, row_count, score,
                 tactic_names, technique_names, sample_rows
          FROM _intel_chain
-         ORDER BY chain_id ASC",
-    )?;
+         ORDER BY chain_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
-        let tactic_json: String = row.get(11)?;
-        let technique_json: String = row.get(12)?;
-        let sample_json: String = row.get(13)?;
+        let tactic_json: String = row.get(12)?;
+        let technique_json: String = row.get(13)?;
+        let sample_json: String = row.get(14)?;
         Ok(IntelChainSummary {
             chain_id: row.get(0)?,
             host: row.get(1)?,
             user: row.get(2)?,
-            start_epoch_ms: row.get(3)?,
-            end_epoch_ms: row.get(4)?,
-            first_row: row.get(5)?,
-            last_row: row.get(6)?,
-            tactic_count: row.get(7)?,
-            event_count: row.get(8)?,
-            row_count: row.get(9)?,
-            score: row.get(10)?,
+            platform: row.get(3)?,
+            start_epoch_ms: row.get(4)?,
+            end_epoch_ms: row.get(5)?,
+            first_row: row.get(6)?,
+            last_row: row.get(7)?,
+            tactic_count: row.get(8)?,
+            event_count: row.get(9)?,
+            row_count: row.get(10)?,
+            score: row.get(11)?,
             tactic_names: serde_json::from_str(&tactic_json).unwrap_or_default(),
             technique_names: serde_json::from_str(&technique_json).unwrap_or_default(),
             sample_rows: serde_json::from_str(&sample_json).unwrap_or_default(),
@@ -354,6 +381,7 @@ pub fn collect_cross_file_events_from_db(
     }
     let host_column = detect_host_column(conn)?;
     let user_column = detect_user_column(conn)?;
+    let platform_column = detect_platform_column(conn)?;
     let has_row_time = table_exists(conn, "_row_time")?
         && conn
             .query_row("SELECT EXISTS(SELECT 1 FROM _row_time LIMIT 1)", [], |row| {
@@ -367,6 +395,10 @@ pub fn collect_cross_file_events_from_db(
         None => ", NULL".to_string(),
     };
     let user_select = match &user_column {
+        Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
+        None => ", NULL".to_string(),
+    };
+    let platform_select = match &platform_column {
         Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
         None => ", NULL".to_string(),
     };
@@ -390,7 +422,7 @@ pub fn collect_cross_file_events_from_db(
 
     let sql = format!(
         "SELECT m.row_num, m.tactic_id, m.tactic_name, m.technique_name, MAX(m.score)
-                {host_select}{user_select}{time_select}
+                {host_select}{user_select}{time_select}{platform_select}
          FROM _intel_match m
          JOIN rows r ON r.row_num = m.row_num
          {time_join}
@@ -422,6 +454,10 @@ pub fn collect_cross_file_events_from_db(
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty()),
                 epoch_ms: row.get(7)?,
+                platform: row
+                    .get::<_, Option<String>>(8)?
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
             });
         }
     }
@@ -454,7 +490,12 @@ fn build_cross_file_chain(
         max_score = max_score.max(ev.score);
     }
 
-    if seen_tactics.len() < MIN_CHAIN_TACTICS {
+    let min_tactics = if max_score >= HIGH_SCORE_CHAIN_THRESHOLD {
+        MIN_HIGH_SCORE_CHAIN_TACTICS
+    } else {
+        MIN_CHAIN_TACTICS
+    };
+    if seen_tactics.len() < min_tactics {
         return None;
     }
     if require_multi_file && distinct_files.len() < 2 {
@@ -509,11 +550,13 @@ fn build_cross_file_chain(
 
     let host = window.iter().find_map(|e| e.host.clone());
     let user = window.iter().find_map(|e| e.user.clone());
+    let platform = window.iter().find_map(|e| e.platform.clone());
 
     Some(IntelChainSummary {
         chain_id: 0,
         host,
         user,
+        platform,
         start_epoch_ms: window.iter().filter_map(|e| e.epoch_ms).min(),
         end_epoch_ms: window.iter().filter_map(|e| e.epoch_ms).max(),
         first_row,
@@ -660,6 +703,39 @@ pub fn detect_user_column(conn: &Connection) -> Result<Option<String>> {
         )
         .optional()?;
     Ok(column)
+}
+
+pub fn detect_platform_column(conn: &Connection) -> Result<Option<String>> {
+    if !table_exists(conn, "rows")? {
+        return Ok(None);
+    }
+    for candidate in ["norm_platform", "platform"] {
+        if table_has_column(conn, "rows", candidate)? {
+            return Ok(Some(candidate.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_intel_chain_platform_column(conn: &Connection) -> Result<()> {
+    if table_exists(conn, "_intel_chain")? && !table_has_column(conn, "_intel_chain", "platform")? {
+        conn.execute("ALTER TABLE _intel_chain ADD COLUMN platform TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", crate::db::quote_ident(table)))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row
+            .get::<_, String>(1)?
+            .eq_ignore_ascii_case(column)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {

@@ -201,18 +201,16 @@ pub fn auto_detect_ioc_type(indicator: &str) -> UniversalIocType {
     }
 
     let file_exts = [
-        ".docx", ".doc", ".xlsx", ".xls", ".pdf", ".zip", ".tar", ".gz", ".7z", ".rar",
-        ".txt", ".csv", ".json", ".xml", ".evtx", ".sys", ".drv", ".vbs", ".js", ".py", ".tmp",
+        ".docx", ".doc", ".xlsx", ".xls", ".pdf", ".zip", ".tar", ".gz", ".xz", ".bz2", ".7z",
+        ".rar", ".txt", ".csv", ".json", ".xml", ".evtx", ".sys", ".drv", ".vbs", ".js", ".py",
+        ".sh", ".so", ".tmp", ".conf", ".log", ".timeout", ".service", ".yaml", ".yml", ".toml",
+        ".pid", ".sock", ".lock", ".bak", ".old", ".swp",
     ];
     if file_exts.iter().any(|ext| s.to_ascii_lowercase().ends_with(ext)) {
         return UniversalIocType::Filename;
     }
 
-    if !s.contains(' ')
-        && s.contains('.')
-        && !s.ends_with('.')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-    {
+    if crate::intel::ioc::is_valid_domain(s) {
         return UniversalIocType::Domain;
     }
 
