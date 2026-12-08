@@ -2444,58 +2444,11 @@ fn find_matching_timeline_rows_bounded_with_options(
         return Ok((rows, None));
     }
 
-    let mut row_set = std::collections::BTreeSet::new();
-    let has_fts = table_exists(conn, "rows_fts")?;
-
-    for kw in keywords {
-        let mut kw_matched = false;
-        if has_fts {
-            let escaped = kw.replace('"', "\"\"");
-            let phrase = format!("\"{escaped}\"");
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT rowid FROM rows_fts WHERE rows_fts MATCH ?1 ORDER BY rowid ASC")
-            {
-                if let Ok(rows) = stmt.query_map([&phrase], |r| r.get::<_, i64>(0)) {
-                    for r in rows.flatten() {
-                        row_set.insert(r);
-                        kw_matched = true;
-                    }
-                }
-            }
-            if !kw_matched && !kw.contains(' ') && !kw.contains('*') {
-                let prefix_phrase = format!("\"{escaped}\"*");
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT rowid FROM rows_fts WHERE rows_fts MATCH ?1 ORDER BY rowid ASC",
-                ) {
-                    if let Ok(rows) = stmt.query_map([&prefix_phrase], |r| r.get::<_, i64>(0)) {
-                        for r in rows.flatten() {
-                            row_set.insert(r);
-                            kw_matched = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if !kw_matched {
-            let pattern = format!("%{kw}%");
-            for col in columns {
-                if col.inferred_type != "blob" {
-                    let ident = db::quote_ident(&col.sql_name);
-                    let sql = format!("SELECT row_num FROM rows WHERE {ident} LIKE ?1");
-                    if let Ok(mut stmt) = conn.prepare(&sql) {
-                        if let Ok(rows) = stmt.query_map([&pattern], |r| r.get::<_, i64>(0)) {
-                            for r in rows.flatten() {
-                                row_set.insert(r);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut filtered_rows: Vec<i64> = row_set.into_iter().collect();
+    let clean: Vec<String> = keywords.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+    let mut filtered_rows = Vec::new();
+    crate::intel::universal_ioc::visit_literal_matches(conn, columns, &clean, |row, _| {
+        filtered_rows.push(row);
+    })?;
     if exclude_noise {
         filtered_rows.retain(|rn| {
             conn.query_row(

@@ -213,60 +213,12 @@ fn find_candidate_rows_complete(
         return Ok(rows);
     }
 
-    let mut row_set = std::collections::BTreeSet::new();
-    let has_fts = table_exists(conn, "rows_fts")?;
-
-    for kw in keywords {
-        let clean = kw.trim();
-        if clean.is_empty() {
-            continue;
-        }
-
-        let mut kw_matched = false;
-        if has_fts {
-            let escaped = clean.replace('"', "\"\"");
-            let phrase = format!("\"{escaped}\"");
-            if let Ok(mut stmt) = conn.prepare("SELECT rowid FROM rows_fts WHERE rows_fts MATCH ?1 ORDER BY rowid ASC") {
-                if let Ok(rows) = stmt.query_map([&phrase], |r| r.get::<_, i64>(0)) {
-                    for r in rows.flatten() {
-                        row_set.insert(r);
-                        kw_matched = true;
-                    }
-                }
-            }
-            if !kw_matched && !clean.contains(' ') && !clean.contains('*') {
-                let prefix_phrase = format!("\"{escaped}\"*");
-                if let Ok(mut stmt) = conn.prepare("SELECT rowid FROM rows_fts WHERE rows_fts MATCH ?1 ORDER BY rowid ASC") {
-                    if let Ok(rows) = stmt.query_map([&prefix_phrase], |r| r.get::<_, i64>(0)) {
-                        for r in rows.flatten() {
-                            row_set.insert(r);
-                            kw_matched = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Full coverage fallback: scan non-blob columns with LIKE without ANY limit
-        if !kw_matched {
-            let pattern = format!("%{clean}%");
-            for col in columns {
-                if col.inferred_type != "blob" {
-                    let ident = db::quote_ident(&col.sql_name);
-                    let sql = format!("SELECT row_num FROM rows WHERE {ident} LIKE ?1 ORDER BY row_num ASC");
-                    if let Ok(mut stmt) = conn.prepare(&sql) {
-                        if let Ok(rows) = stmt.query_map([&pattern], |r| r.get::<_, i64>(0)) {
-                            for r in rows.flatten() {
-                                row_set.insert(r);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(row_set.into_iter().collect())
+    let clean: Vec<String> = keywords.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+    let mut rows = Vec::new();
+    crate::intel::universal_ioc::visit_literal_matches(conn, columns, &clean, |row, _| {
+        rows.push(row);
+    })?;
+    Ok(rows)
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {

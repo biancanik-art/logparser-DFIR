@@ -278,3 +278,18 @@ fn linux_folder_inventory_discovers_hidden_deep_and_extensionless_text() {
         }
     }
 }
+
+#[test]
+fn literal_hunt_finds_embedded_values_and_does_not_treat_wildcards_as_sql() {
+    use log_parser_lib::intel::universal_ioc::visit_literal_matches;
+    let dir = temp_dir("literal_hunt");
+    let path = dir.join("messages");
+    std::fs::write(&path, "contoso.com token_100%\nembedded-contoso.com-suffix\ntokenX100Z\n").unwrap();
+    let (conn, result) = import(&path);
+    let indicators = vec!["CONTOSO.COM".to_string(), "token_100%".to_string()];
+    let mut hits = Vec::new();
+    visit_literal_matches(&conn, &result.columns, &indicators, |row, ids| {
+        hits.push((row, ids.to_vec()));
+    }).unwrap();
+    assert_eq!(hits, vec![(1, vec![0, 1]), (2, vec![0])]);
+}

@@ -2795,85 +2795,48 @@ pub async fn cross_search_batch_files(
             return Ok(Vec::new());
         }
 
-        let mut open_dbs = Vec::new();
+        let mut results: Vec<BatchIndicatorResult> = clean_indicators.iter()
+            .map(|indicator| BatchIndicatorResult {
+                indicator: indicator.clone(),
+                indicator_type: crate::intel::universal_ioc::auto_detect_ioc_type(indicator).as_str().to_string(),
+                total_matches: 0,
+                file_hits: Vec::new(),
+            }).collect();
+
+        // One scan per source, not a separate FTS query per indicator. A source
+        // failure must not be presented as a clean zero-hit result.
         for target in &files {
-            let file_name = Path::new(&target.path)
-                .file_name()
+            let file_name = Path::new(&target.path).file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| target.path.clone());
-            let (sheet_name, db_path) = match target.ensure_cached_db() {
-                Ok(pair) => pair,
-                Err(_) => continue,
-            };
-
-            if db_path.exists() {
-                if let Ok(conn) = db::open(&db_path) {
-                    open_dbs.push((target.clone(), file_name, sheet_name, conn));
-                }
-            }
-        }
-
-        let mut results = Vec::with_capacity(clean_indicators.len());
-
-        for indicator in clean_indicators {
-            let detected_type = crate::intel::universal_ioc::auto_detect_ioc_type(&indicator);
-            let escaped = indicator.replace('"', "\"\"");
-            let phrase = format!("\"{escaped}\"");
-            let prefix_phrase = format!("\"{escaped}\"*");
-
-            let mut file_hits = Vec::new();
-            let mut total_matches = 0i64;
-
-            for (target, file_name, sheet_name, conn) in &open_dbs {
-                let mut match_count: i64 = conn
-                    .query_row(
-                        "SELECT count(*) FROM rows_fts WHERE rows_fts MATCH ?1",
-                        [&phrase],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-
-                let mut used_phrase = phrase.clone();
-                if match_count == 0 && !indicator.contains(' ') && !indicator.contains('*') {
-                    if let Ok(cnt) = conn.query_row(
-                        "SELECT count(*) FROM rows_fts WHERE rows_fts MATCH ?1",
-                        [&prefix_phrase],
-                        |r| r.get(0),
-                    ) {
-                        if cnt > 0 {
-                            match_count = cnt;
-                            used_phrase = prefix_phrase.clone();
-                        }
+            let (sheet_name, db_path) = target.ensure_cached_db()
+                .map_err(|e| format!("Incomplete hunt: {}: {e}", target.path))?;
+            let conn = db::open(&db_path)
+                .map_err(|e| format!("Incomplete hunt: {}: {e}", target.path))?;
+            let columns = db::load_columns(&conn)
+                .map_err(|e| format!("Incomplete hunt: {}: {e}", target.path))?;
+            let mut counts = vec![0i64; results.len()];
+            let mut samples = vec![Vec::<i64>::new(); results.len()];
+            crate::intel::universal_ioc::visit_literal_matches(
+                &conn, &columns, &clean_indicators, |row_num, hits| {
+                    for &i in hits {
+                        counts[i] += 1;
+                        if samples[i].len() < 3 { samples[i].push(row_num); }
                     }
                 }
-
-                if match_count > 0 {
-                    let mut sample_rows = Vec::new();
-                    if let Ok(mut stmt) =
-                        conn.prepare("SELECT rowid FROM rows_fts WHERE rows_fts MATCH ?1 LIMIT 3")
-                    {
-                        if let Ok(rows) = stmt.query_map([&used_phrase], |r| r.get::<_, i64>(0)) {
-                            sample_rows = rows.filter_map(|r| r.ok()).collect();
-                        }
-                    }
-
-                    total_matches += match_count;
-                    file_hits.push(BatchFileHit {
+            ).map_err(|e| format!("Incomplete hunt: {}: {e}", target.path))?;
+            for (i, result) in results.iter_mut().enumerate() {
+                if counts[i] > 0 {
+                    result.total_matches += counts[i];
+                    result.file_hits.push(BatchFileHit {
                         file_name: file_name.clone(),
                         path: target.path.clone(),
                         sheet: sheet_name.clone(),
-                        match_count,
-                        sample_row_nums: sample_rows,
+                        match_count: counts[i],
+                        sample_row_nums: std::mem::take(&mut samples[i]),
                     });
                 }
             }
-
-            results.push(BatchIndicatorResult {
-                indicator,
-                indicator_type: detected_type.as_str().to_string(),
-                total_matches,
-                file_hits,
-            });
         }
 
         // Sort descending by total_matches so hits are at top

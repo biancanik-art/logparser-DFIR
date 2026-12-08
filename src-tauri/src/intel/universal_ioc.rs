@@ -259,6 +259,53 @@ impl CidrMatcher {
     }
 }
 
+/// Search every non-blob column, including raw evidence, in one pass.
+/// ASCII-insensitive literal matching; no FTS tokenization or LIKE wildcards.
+/// Each indicator is emitted once per row even if it occurs in several fields.
+pub fn visit_literal_matches(
+    conn: &Connection,
+    columns: &[db::ColumnMeta],
+    indicators: &[String],
+    mut on_match: impl FnMut(i64, &[usize]),
+) -> Result<()> {
+    if indicators.is_empty() { return Ok(()); }
+    anyhow::ensure!(indicators.iter().all(|s| !s.is_empty()), "empty literal indicator");
+    let matcher = aho_corasick::AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(indicators)?;
+    let names: Vec<String> = columns.iter()
+        .filter(|c| c.inferred_type != "blob")
+        .map(|c| format!("CAST({} AS TEXT)", db::quote_ident(&c.sql_name)))
+        .collect();
+    if names.is_empty() { return Ok(()); }
+    let sql = format!("SELECT row_num, {} FROM rows ORDER BY row_num", names.join(", "));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut seen = vec![false; indicators.len()];
+    let mut hits = Vec::new();
+    while let Some(row) = rows.next()? {
+        let row_num: i64 = row.get(0)?;
+        for idx in 0..names.len() {
+            if let Some(value) = row.get::<_, Option<String>>(idx + 1)? {
+                for m in matcher.find_overlapping_iter(&value) {
+                    let i = m.pattern().as_usize();
+                    if !seen[i] {
+                        seen[i] = true;
+                        hits.push(i);
+                    }
+                }
+            }
+        }
+        if !hits.is_empty() {
+            hits.sort_unstable();
+            on_match(row_num, &hits);
+            for &i in &hits { seen[i] = false; }
+            hits.clear();
+        }
+    }
+    Ok(())
+}
+
 pub struct CompiledUniversalIocs {
     pub exact_tokens: HashMap<String, (i64, String, bool)>,
     pub substrings: Vec<(String, i64, String, bool)>,
@@ -436,13 +483,16 @@ pub fn execute_universal_ioc_scan(
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
 
-            for (col_name, val_str) in &row_values {
-                if col_name == "raw_evidence" {
-                    continue;
-                }
-
+            // Prefer a structured field when both it and the original evidence
+            // contain the same IOC, but never skip original evidence.
+            let mut row_iocs = HashSet::new();
+            for (col_name, val_str) in row_values.iter()
+                .filter(|(name, _)| name != "raw_evidence")
+                .chain(row_values.iter().filter(|(name, _)| name == "raw_evidence"))
+            {
                 let hits = compiled.match_value(val_str);
                 for (ioc_id, ioc_type, matched_val, match_kind, is_exclusion) in hits {
+                    if !row_iocs.insert(ioc_id) { continue; }
                     unique_rows.insert(row_num);
                     unique_iocs.insert(ioc_id);
                     if is_exclusion {
