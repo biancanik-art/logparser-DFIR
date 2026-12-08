@@ -5845,6 +5845,27 @@
         ...links.slice(0, 5).map(p => `Link: ${p}`),
       ].join("\n");
       console.info("Evidence directory inventory", scanResult);
+      lastFolderInventory = scanResult;
+      let manifestBtn = document.getElementById("export-evidence-inventory");
+      if (!manifestBtn) {
+        manifestBtn = document.createElement("button");
+        manifestBtn.id = "export-evidence-inventory";
+        manifestBtn.className = "btn btn-small";
+        manifestBtn.textContent = "Export evidence inventory JSON";
+        const parent = document.getElementById("correlation-add-folder-btn")?.parentElement;
+        if (parent) parent.appendChild(manifestBtn);
+        manifestBtn.addEventListener("click", async () => {
+          try {
+            const destPath = await invoke("plugin:dialog|save", {options: {defaultPath:"evidence-inventory.json", filters:[{name:"JSON",extensions:["json"]}]}});
+            if (!destPath) return;
+            const inventory = { ...lastFolderInventory, files: (lastFolderInventory?.files || []).map(file => {
+              const entry = loadedFiles.find(f => f.path === file.path);
+              return {...file, status: entry?.error ? "failed" : entry?.indexing ? "indexing" : entry?.warning ? "warning" : entry?.cacheDbPath ? "indexed" : "not indexed", rowCount: entry?.rowCount ?? null, error: entry?.error || null, warning: entry?.warning || null};
+            }) };
+            await invoke("export_text_file", {destPath, content: JSON.stringify(inventory, null, 2)});
+          } catch (e) { alert(String(e)); }
+        });
+      }
 
       if (!scanResult || !scanResult.files || scanResult.files.length === 0) {
         alert(
@@ -5860,6 +5881,7 @@
         `Discovered ${totalFound} supported evidence files (${totalMb} MB) in:\n${folderPath}\n\n${coverage}\n\nIngest and index the supported files?`
       );
       if (!proceed) return;
+      invalidateHuntSession();
 
       showProgress(`Registering ${totalFound} evidence files...`, 0.15);
 
@@ -6795,6 +6817,7 @@
   }
 
   function removeFile() {
+    invalidateHuntSession();
     sourceLoadSequence += 1;
     activeSourceLoad = null;
     activeSheetImport = null;
@@ -7161,13 +7184,124 @@
   }
 
   let latestBatchResults = [];
+  let activeHuntSession = null;
+  let huntSessionPage = 1;
+  let huntSessionGeneration = 0;
+  let lastFolderInventory = null;
+
+  function invalidateHuntSession() {
+    huntSessionGeneration += 1;
+    const previous = activeHuntSession;
+    activeHuntSession = null;
+    latestBatchResults = [];
+    latestMasterTimelineEvents = [];
+    latestMasterTimelineMeta = { totalMatched: 0, truncated: false, indicators: [], fromEpochMs: null, toEpochMs: null };
+    if (previous?.sessionId) invoke("close_unified_timeline_session", { sessionId: previous.sessionId }).catch(console.warn);
+  }
+
+  async function loadHuntSessionPage(page, openGrid = false) {
+    const current = activeHuntSession;
+    if (!current) return;
+    const result = await invoke("query_unified_timeline_page", {
+      sessionId: current.sessionId, page, pageSize: 500,
+      quickSearch: null, columnFilters: null, sortColumn: null, sortDesc: false,
+    });
+    if (activeHuntSession !== current) return;
+    huntSessionPage = page;
+    latestMasterTimelineEvents = result.events || [];
+    populateMasterTimelineMachineFilters(latestMasterTimelineEvents);
+    const pageStatus = document.getElementById("hunt-session-page-status");
+    if (pageStatus) pageStatus.textContent = `Page ${page} of ${Math.max(1, Math.ceil(result.totalCount / 500))} · ${result.totalCount} matching events`;
+    const prev = document.getElementById("hunt-session-prev");
+    const next = document.getElementById("hunt-session-next");
+    if (prev) prev.disabled = page <= 1;
+    if (next) next.disabled = !result.hasMore;
+    if (openGrid && latestMasterTimelineEvents.length) {
+      await renderUnifiedCorrelatedGrid(latestMasterTimelineEvents, `Hunted evidence — page ${page} (undated records last)`);
+    }
+  }
+
+  async function exportHuntSession(format, destPath, session = activeHuntSession) {
+    if (!session) throw new Error("No completed hunt session");
+    return invoke(format === "csv" ? "export_unified_timeline_session_csv" : "export_unified_timeline_session_xlsx", {
+      sessionId: session.sessionId, destPath,
+      quickSearch: null, columnFilters: null, sortColumn: null, sortDesc: false,
+    });
+  }
+
+  async function promptHuntSessionExport(format, session = activeHuntSession) {
+    if (!session) return;
+    const dest = await invoke("plugin:dialog|save", { options: {
+      filters: [{name: format.toUpperCase(), extensions: [format]}],
+      defaultPath: `hunted_forensic_timeline_${new Date().toISOString().slice(0,10)}.${format}`,
+    }});
+    if (!dest) return;
+    showProgress("Exporting complete hunt session...", 0.4);
+    try {
+      const result = await exportHuntSession(format, dest, session);
+      alert(`Exported ${result.totalExported} records to:\n${result.destPath || dest}\nSource coverage: ${session.coverageStatus}`);
+    } finally { hideProgress(); }
+  }
+
+  async function runTypedHunt(files, indicators, fromEpoch, toEpoch) {
+    invalidateHuntSession();
+    const generation = huntSessionGeneration;
+    showProgress("Building complete case-wide IOC timeline...", 0.4);
+    const built = await invoke("prepare_unified_timeline_query", { spec: {
+      targets: files, indicators, fromEpoch, toEpoch, includeUndated: true,
+      quickSearch: null, columnFilters: [], sortColumn: null, sortDesc: false,
+    }});
+    if (generation !== huntSessionGeneration) {
+      await invoke("close_unified_timeline_session", {sessionId: built.sessionId});
+      return;
+    }
+    activeHuntSession = built;
+    latestBatchResults = built.indicatorResults || [];
+    latestMasterTimelineMeta = {totalMatched: built.totalMatches, truncated: built.totalMatches > 500, maxEvents: 500,
+      hiddenNoiseCount: 0, indicators, fromEpochMs: fromEpoch, toEpochMs: toEpoch,
+      sessionId: built.sessionId, coverageStatus: built.coverageStatus};
+    await loadHuntSessionPage(1);
+    const errorCount = (built.sourceErrors || []).length;
+    crossSearchStatus.textContent = `Hunt complete: ${built.totalMatches} matching records; ${built.undatedMatches || 0} undated/unresolved (not confirmed inside the window). ${built.successfulSources}/${built.totalSources} sources processed. Coverage: ${built.coverageStatus}; ${errorCount} source warnings/errors. No heuristic suppression applied.`;
+    crossSearchResults.innerHTML = "";
+    const panel = document.createElement("div");
+    panel.className = "cross-file-result-card";
+    panel.innerHTML = '<div id="hunt-session-page-status"></div><div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-small" id="hunt-session-prev">Previous page</button><button class="btn btn-small" id="hunt-session-next">Next page</button><button class="btn btn-small" id="hunt-session-view">View page in grid</button><button class="btn btn-small" id="hunt-session-xlsx">Export all XLSX</button><button class="btn btn-small" id="hunt-session-csv">Export all CSV</button></div>';
+    crossSearchResults.appendChild(panel);
+    const bind = (id, fn) => document.getElementById(id)?.addEventListener("click", () => Promise.resolve(fn()).catch(e => alert(String(e))));
+    bind("hunt-session-prev", () => loadHuntSessionPage(Math.max(1, huntSessionPage - 1)));
+    bind("hunt-session-next", () => loadHuntSessionPage(huntSessionPage + 1));
+    bind("hunt-session-view", () => loadHuntSessionPage(huntSessionPage, true));
+    bind("hunt-session-xlsx", () => promptHuntSessionExport("xlsx"));
+    bind("hunt-session-csv", () => promptHuntSessionExport("csv"));
+    const coverage = document.createElement("pre");
+    coverage.style.whiteSpace = "pre-wrap";
+    coverage.textContent = (built.sourceErrors || []).map(e => `${e.sourcePath}: ${e.errorMessage}`).join("\n");
+    if (errorCount) crossSearchResults.appendChild(coverage);
+    const summary = document.createElement("pre");
+    summary.style.whiteSpace = "pre-wrap";
+    summary.textContent = latestBatchResults.map(r => `${r.indicator} — ${r.totalMatches} matching records (includes unresolved dates)`).join("\n");
+    crossSearchResults.appendChild(summary);
+    const pageStatus = document.getElementById("hunt-session-page-status");
+    if (pageStatus) pageStatus.textContent = `Page 1 of ${Math.max(1, Math.ceil(built.totalMatches / 500))}`;
+    const prev = document.getElementById("hunt-session-prev");
+    const next = document.getElementById("hunt-session-next");
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = built.totalMatches <= 500;
+    if (huntingExportTimelineBtn) huntingExportTimelineBtn.disabled = false;
+    if (huntingExportIocsBtn) huntingExportIocsBtn.disabled = !latestBatchResults.length;
+    if (crossBatchExportBtn) crossBatchExportBtn.disabled = false;
+    hideProgress();
+  }
 
   function parseBatchIndicatorsFromText(text) {
     if (!text) return [];
-    return text
-      .split(/[\r\n,]+/)
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0 && !t.startsWith("#"));
+    // A regex or explicit literal can contain commas. Keep each such line intact.
+    const values = text.split(/[\r\n]+/).flatMap(line => {
+      const t = line.trim();
+      return /^(regex|literal|case):/.test(t) ? [t] : t.split(",");
+    }).map(t => t.trim()).filter(t => t && !t.startsWith("#"));
+    return [...new Set(values)];
   }
 
   function getTimelineFilterOptions() {
@@ -7212,6 +7346,10 @@
 
   async function runCrossBatchSearch() {
     if (!crossBatchInput) return;
+    if (batchCachingInFlight || sheetLoadInFlight) {
+      alert("Evidence indexing is still running. Complete indexing before hunting.");
+      return;
+    }
     const indicators = parseBatchIndicatorsFromText(crossBatchInput.value);
     const filterOpts = getTimelineFilterOptions();
 
@@ -7260,6 +7398,13 @@
         cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
       }));
 
+      // Typed IOC hunts use the persistent backend session, not the legacy
+      // 25k preview or FTS count gate. Date-only workflows retain existing options.
+      if (indicators.length > 0) {
+        await runTypedHunt(filesPayload, indicators, fromEpoch, toEpoch);
+        return;
+      }
+      invalidateHuntSession();
       // Register into backend universal_ioc so forensic export contains them
       try {
         if (indicators.length > 0) {
@@ -7581,6 +7726,10 @@
   }
 
   async function exportHuntedTimeline() {
+    if (activeHuntSession) {
+      try { await promptHuntSessionExport("xlsx"); } catch (e) { alert(String(e)); }
+      return;
+    }
     if (!latestMasterTimelineEvents || latestMasterTimelineEvents.length === 0) {
       alert("No hunted timeline events available to export. Run a search or time window query first.");
       return;
@@ -7685,6 +7834,10 @@
         await runCrossBatchSearch();
       }
 
+      if (activeHuntSession) {
+        await promptHuntSessionExport("xlsx");
+        return;
+      }
       const defaultName = `full_case_forensic_workbook_${new Date().toISOString().slice(0, 10)}.xlsx`;
       const savePath = await invoke("plugin:dialog|save", {
         options: {
@@ -8727,6 +8880,7 @@
 
   if (crossBatchClearBtn) {
     crossBatchClearBtn.addEventListener("click", () => {
+      invalidateHuntSession();
       if (crossBatchInput) crossBatchInput.value = "";
       if (crossBatchCountHint) crossBatchCountHint.textContent = "0 indicators detected";
       crossSearchResults.innerHTML = "";
@@ -13604,6 +13758,10 @@ If the command is benign or standard administrative activity, state that clearly
     const huntingViewTimelineBtn = document.getElementById("batch-view-all-unified-btn");
     if (huntingViewTimelineBtn) {
       huntingViewTimelineBtn.addEventListener("click", () => {
+        if (activeHuntSession) {
+          loadHuntSessionPage(huntSessionPage, true).catch(e => alert(String(e)));
+          return;
+        }
         if (latestMasterTimelineEvents && latestMasterTimelineEvents.length > 0) {
           // Clear any leftover Grid filters so Master Timeline results display unfiltered
           activeTimeFilter = null;

@@ -1029,6 +1029,8 @@ pub async fn export_unified_timeline_session_xlsx(
             "Operation / Action",
             "Details / Parameters",
             "MITRE / Threat Tags",
+            "Time Status",
+            "Raw Fields JSON (CSV contains full value)",
         ];
 
         let mut current_sheet_num = 1;
@@ -1046,7 +1048,7 @@ pub async fn export_unified_timeline_session_xlsx(
 
         let select_sql = format!(
             "SELECT file_name, source_path, source_row_num, utc_text, epoch_ms,
-                    user, host, action, details, mitre_tags
+                    user, host, action, details, mitre_tags, raw_fields_json, time_status
              FROM timeline_events
              {where_sql}
              {order_sql}"
@@ -1069,6 +1071,8 @@ pub async fn export_unified_timeline_session_xlsx(
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(11)?,
                 ))
             })
             .map_err(|e| format!("Export query error: {e}"))?;
@@ -1079,7 +1083,7 @@ pub async fn export_unified_timeline_session_xlsx(
         let mut range_start = 1;
 
         for res in rows {
-            let (file_name, path, row_num, utc_text, epoch_ms, user, host, action, details, mitre_tags) =
+            let (file_name, path, row_num, utc_text, epoch_ms, user, host, action, details, mitre_tags, raw_json, time_status) =
                 res.map_err(|e| format!("Read row error: {e}"))?;
 
             if row_in_sheet >= EXCEL_SHEET_ROW_LIMIT {
@@ -1149,6 +1153,13 @@ pub async fn export_unified_timeline_session_xlsx(
             current_sheet
                 .write_string(excel_row, 10, mitre_tags.as_deref().unwrap_or("—"))
                 .map_err(|e| format!("Write cell error: {e}"))?;
+            current_sheet.write_string(excel_row, 11, if time_status == 0 { "dated" } else { "undated / unresolved" })
+                .map_err(|e| e.to_string())?;
+            let raw = raw_json.as_deref().unwrap_or("");
+            let display = if raw.encode_utf16().count() > 32767 {
+                "[Excel cell limit exceeded; export CSV for the complete original field JSON]".to_string()
+            } else { raw.to_string() };
+            current_sheet.write_string(excel_row, 12, &display).map_err(|e| e.to_string())?;
         }
 
         sheet_ranges.push((
@@ -1301,7 +1312,7 @@ pub async fn export_unified_timeline_session_csv(
 
         let select_sql = format!(
             "SELECT file_name, source_path, source_row_num, utc_text, epoch_ms,
-                    user, host, action, details, mitre_tags
+                    user, host, action, details, mitre_tags, raw_fields_json, time_status
              FROM timeline_events
              {where_sql}
              {order_sql}"
@@ -1324,6 +1335,8 @@ pub async fn export_unified_timeline_session_csv(
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(11)?,
                 ))
             })
             .map_err(|e| format!("Query error: {e}"))?;
@@ -1345,12 +1358,14 @@ pub async fn export_unified_timeline_session_csv(
                 "Operation / Action",
                 "Details / Parameters",
                 "MITRE / Threat Tags",
+                "Time Status",
+                "Raw Fields JSON",
             ])
             .map_err(|e| format!("Write CSV header error: {e}"))?;
 
         let mut total_exported = 0;
         for res in rows {
-            let (file_name, path, row_num, utc_text, epoch_ms, user, host, action, details, mitre_tags) =
+            let (file_name, path, row_num, utc_text, epoch_ms, user, host, action, details, mitre_tags, raw_json, time_status) =
                 res.map_err(|e| format!("Read row error: {e}"))?;
 
             total_exported += 1;
@@ -1367,6 +1382,8 @@ pub async fn export_unified_timeline_session_csv(
                     action.unwrap_or_else(|| "—".to_string()),
                     details.unwrap_or_else(|| "—".to_string()),
                     mitre_tags.unwrap_or_else(|| "—".to_string()),
+                    if time_status == 0 { "dated".to_string() } else { "undated / unresolved".to_string() },
+                    raw_json.unwrap_or_default(),
                 ])
                 .map_err(|e| format!("Write CSV row error: {e}"))?;
         }
