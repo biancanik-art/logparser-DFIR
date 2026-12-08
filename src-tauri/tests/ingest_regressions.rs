@@ -365,3 +365,29 @@ fn gzip_signature_without_extension_and_targz_members() {
     let member: String = conn.query_row("SELECT archive_member FROM rows LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(member.ends_with("var/log/messages"));
 }
+
+#[test]
+fn glibc_login_and_sqlite_artifacts_are_searchable() {
+    let dir = temp_dir("binary_artifacts");
+    let path = dir.join("wtmp");
+    let mut record = vec![0u8;384];
+    record[0..2].copy_from_slice(&7u16.to_le_bytes());
+    record[4..8].copy_from_slice(&1234i32.to_le_bytes());
+    record[44..49].copy_from_slice(b"alice");
+    record[76..87].copy_from_slice(b"contoso.com");
+    record[340..344].copy_from_slice(&1796077670i32.to_le_bytes());
+    record[348..352].copy_from_slice(&[203,0,113,42]);
+    std::fs::write(&path, record).unwrap();
+    let (conn, result) = import(&path);
+    assert_eq!(result.row_count,1);
+    assert_eq!(fts_hits(&conn,"\"203.0.113.42\""),1);
+    let path = dir.join("evidence.db");
+    let original = rusqlite::Connection::open(&path).unwrap();
+    original.execute_batch("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES ('contoso.com');").unwrap();
+    drop(original);
+    let before = std::fs::read(&path).unwrap();
+    let (conn,result) = import(&path);
+    assert_eq!(result.row_count,1);
+    assert_eq!(fts_hits(&conn,"\"contoso.com\""),1);
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+}

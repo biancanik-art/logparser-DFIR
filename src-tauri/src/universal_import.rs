@@ -13,6 +13,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
+#[path = "linux_artifacts.rs"]
+mod linux_artifacts;
+
 const BATCH_SIZE: usize = 5000;
 const INITIAL_SCHEMA_SAMPLE_SIZE: usize = 10_000;
 
@@ -41,6 +44,10 @@ pub enum UniversalFormat {
     Xml,
     Excel,
     BinaryStrings,
+    LinuxLogin,
+    LinuxLastlog,
+    SystemdJournal,
+    SqliteArtifact,
 }
 
 pub struct UniversalImportResult {
@@ -244,6 +251,19 @@ pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
     if compression == CompressionKind::Zip || is_tar_container(path) {
         return Ok(UniversalFormat::CompressedSyslog);
     }
+    let mut signature = [0u8; 16];
+    if let Ok(mut reader) = open_path_decompressed_reader(path) {
+        let n = reader.read(&mut signature).unwrap_or(0);
+        if signature[..n].starts_with(b"LPKSHHRH") { return Ok(UniversalFormat::SystemdJournal); }
+        if signature[..n].starts_with(b"SQLite format 3\0") { return Ok(UniversalFormat::SqliteArtifact); }
+    }
+    let artifact_name = inner_name.strip_prefix("evidence_").unwrap_or(&inner_name);
+    let is_rotated = |stem: &str| artifact_name == stem || artifact_name.strip_prefix(stem)
+        .is_some_and(|s| s.starts_with('.') || s.starts_with('-'));
+    if is_rotated("wtmp") || is_rotated("btmp") || is_rotated("utmp") {
+        return Ok(UniversalFormat::LinuxLogin);
+    }
+    if is_rotated("lastlog") { return Ok(UniversalFormat::LinuxLastlog); }
     if compression != CompressionKind::None {
         if inner_name.ends_with(".json") {
             return Ok(UniversalFormat::CompressedJson);
@@ -388,13 +408,14 @@ fn record_failure(
     record_num: i64,
     raw_payload: &str,
     error_message: &str,
-) {
+) -> Result<()> {
     let now = Utc::now().to_rfc3339();
-    let _ = conn.execute(
+    conn.execute(
         "INSERT INTO _parse_failures (source_path, record_num, raw_payload, error_message, occurred_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         rusqlite::params![source_path, record_num, raw_payload, error_message, now],
-    );
+    )?;
+    Ok(())
 }
 
 pub fn flatten_json_value(prefix: &str, value: &Value, out: &mut HashMap<String, String>) {
@@ -602,6 +623,8 @@ pub fn import_stream_into_db(
         ("byte_offset", "Decoded Stream Byte Offset"),
         ("artifact_kind", "Artifact Kind"),
         ("string_encoding", "String Encoding"),
+        ("sqlite_table", "SQLite Table"),
+        ("layout_status", "Binary Layout Status"),
     ];
 
     let mut all_headers = Vec::new();
@@ -703,7 +726,7 @@ pub fn import_stream_into_db(
                     current_record_num,
                     &raw_payload,
                     &err_msg,
-                );
+                )?;
             }
         }
     }
@@ -893,7 +916,8 @@ fn insert_batch(
                         "norm_noise" => values.push(norm_noise.clone()),
                         "raw_evidence" => values.push(Some(raw_str.clone())),
                         "original_stamp" | "stamp_status" | "year_hint" | "previous_stamp_hint" |
-                        "archive_member" | "source_record_num" | "byte_offset" | "artifact_kind" | "string_encoding" => values.push(fields.get(name).cloned()),
+                        "archive_member" | "source_record_num" | "byte_offset" | "artifact_kind" | "string_encoding" |
+                        "sqlite_table" | "layout_status" => values.push(fields.get(name).cloned()),
                         _ => values.push(None),
                     },
                     ColumnSource::Field(key) => values.push(fields.get(key).cloned()),
@@ -1270,6 +1294,9 @@ fn open_record_stream_depth(source_path: &Path, format: UniversalFormat, depth: 
     }
     if format == UniversalFormat::BinaryStrings {
         return Ok(Box::new(BinaryStringStream::new(source_path)?));
+    }
+    if matches!(format, UniversalFormat::LinuxLogin | UniversalFormat::LinuxLastlog | UniversalFormat::SystemdJournal | UniversalFormat::SqliteArtifact) {
+        return Ok(Box::new(linux_artifacts::ArtifactStream::new(source_path, format)?));
     }
     // Archive member CSV/TSV retains original text/record provenance. Top-level
     // tabular imports continue using the structured CSV/Excel importers.

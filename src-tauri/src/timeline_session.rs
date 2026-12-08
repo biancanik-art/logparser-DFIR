@@ -391,6 +391,15 @@ pub fn prepare_timeline_session_core(
         let mut source_counts = vec![0i64; indicator_results.len()];
         let mut source_samples = vec![Vec::<i64>::new(); indicator_results.len()];
         let mut extraction_incomplete = false;
+        if columns.iter().any(|c| c.sql_name == "artifact_kind") {
+            let raw_only: i64 = source_conn.query_row(
+                "SELECT COUNT(*) FROM rows WHERE artifact_kind='extracted_binary_string'", [], |r| r.get(0)
+            ).map_err(|e| format!("Cannot inspect raw-only coverage for {}: {e}", target.path))?;
+            if raw_only > 0 {
+                source_errors.push(SourceCoverageError { source_path: target.path.clone(), sheet: Some(sheet_name.clone()),
+                    error_message: format!("{raw_only} binary string records; this is raw string coverage, not complete structured artifact parsing") });
+            }
+        }
         // A retained parse failure is searchable, but cannot certify full parsing.
         if table_exists(&source_conn, "_parse_failures").unwrap_or(false) {
             let failures: i64 = source_conn.query_row("SELECT COUNT(*) FROM _parse_failures", [], |r| r.get(0))
