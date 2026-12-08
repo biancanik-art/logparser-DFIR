@@ -2002,7 +2002,7 @@ fn is_access_timestamp_name(name: &str) -> bool {
     lower.contains("access") || lower == "atime" || lower.ends_with("_atime")
 }
 
-fn is_fse_table(columns: &[ColumnMeta]) -> bool {
+pub(crate) fn is_fse_table(columns: &[ColumnMeta]) -> bool {
     let mut has_access = false;
     let mut has_mod_change_create = false;
     for col in columns {
@@ -2049,7 +2049,7 @@ fn is_high_risk_fse_path(path: &str) -> bool {
     HIGH_RISK_SUBSTRINGS.iter().any(|p| lower.contains(p))
 }
 
-fn fse_path_columns(columns: &[ColumnMeta]) -> Vec<String> {
+pub(crate) fn fse_path_columns(columns: &[ColumnMeta]) -> Vec<String> {
     columns
         .iter()
         .filter(|col| {
@@ -2162,7 +2162,7 @@ fn count_hidden_noise_rows(
     }
 }
 
-fn row_matches_fse_high_risk(
+pub(crate) fn row_matches_fse_high_risk(
     conn: &Connection,
     row_num: i64,
     path_cols: &[String],

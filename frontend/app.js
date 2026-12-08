@@ -5845,7 +5845,7 @@
         ...errors.slice(0, 5).map(p => `Error: ${p}`),
         ...links.slice(0, 5).map(p => `Link: ${p}`),
       ].join("\n");
-      console.info("Evidence directory inventory", scanResult);
+      // Evidence paths are retained in the local inventory, not console logs.
       lastFolderInventory = scanResult;
       let manifestBtn = document.getElementById("export-evidence-inventory");
       if (!manifestBtn) {
@@ -7189,6 +7189,39 @@
   let huntSessionPage = 1;
   let huntSessionGeneration = 0;
   let lastFolderInventory = null;
+  const huntSourceTimeRules = new Map();
+
+  function getHuntTimeRule() {
+    const yearText = document.getElementById("hunt-source-year")?.value?.trim() || "";
+    const year = yearText ? Number(yearText) : null;
+    if (year !== null && (!Number.isInteger(year) || year < 1900 || year > 9999)) {
+      throw new Error("Provide a verified four-digit year for yearless syslog, or leave it blank.");
+    }
+    return {
+      timezone: document.getElementById("hunt-source-timezone")?.value?.trim() || null,
+      dateConvention: document.getElementById("hunt-source-date-order")?.value || null,
+      year,
+    };
+  }
+
+  function copyMappingRuleToHunt(scope) {
+    const zone = timezoneInput.value.trim() || null;
+    const dateConvention = dateConventionSelect.value || null;
+    if (!zone && !dateConvention) { alert("Enter the source timezone or date order first."); return; }
+    if (scope === "source") {
+      if (!currentPath) { alert("No active evidence source."); return; }
+      huntSourceTimeRules.set(currentPath, {timezone: zone, dateConvention, year:null});
+      invalidateHuntSession();
+      alert("Hunt time rule set for the active source only.");
+    } else {
+      const field = document.getElementById("hunt-source-timezone");
+      const order = document.getElementById("hunt-source-date-order");
+      if (field) field.value = zone || "";
+      if (order) order.value = dateConvention || "";
+      invalidateHuntSession();
+      alert("Workspace hunt defaults set. They will be used only for timestamps without explicit offsets or source-specific rules.");
+    }
+  }
 
   function invalidateHuntSession() {
     huntSessionGeneration += 1;
@@ -7248,8 +7281,15 @@
     invalidateHuntSession();
     const generation = huntSessionGeneration;
     showProgress("Building complete case-wide IOC timeline...", 0.4);
+    const filterOpts = getTimelineFilterOptions();
     const built = await invoke("prepare_unified_timeline_query", { spec: {
       targets: files, indicators, fromEpoch, toEpoch, includeUndated: true,
+      timeRule: getHuntTimeRule(),
+      sourceTimeRules: Object.fromEntries(huntSourceTimeRules),
+      matchAnyTimestampField: document.getElementById("hunt-any-timestamp")?.checked ?? true,
+      includeAccessTime: filterOpts.includeAccessTime,
+      hideBenignNoise: indicators.length === 0 && filterOpts.hideBenignNoise,
+      fseHighRiskOnly: indicators.length === 0 && filterOpts.fseHighRiskOnly,
       quickSearch: null, columnFilters: [], sortColumn: null, sortDesc: false,
     }});
     if (generation !== huntSessionGeneration) {
@@ -7263,7 +7303,7 @@
       sessionId: built.sessionId, coverageStatus: built.coverageStatus};
     await loadHuntSessionPage(1);
     const errorCount = (built.sourceErrors || []).length;
-    crossSearchStatus.textContent = `Hunt complete: ${built.totalMatches} matching records; ${built.undatedMatches || 0} undated/unresolved (not confirmed inside the window). ${built.successfulSources}/${built.totalSources} sources processed. Coverage: ${built.coverageStatus}; ${errorCount} source warnings/errors. No heuristic suppression applied.`;
+    crossSearchStatus.textContent = `Hunt complete: ${built.totalMatches} matching records; ${built.undatedMatches || 0} undated/unresolved (not confirmed inside the window). ${built.successfulSources}/${built.totalSources} sources processed. Coverage: ${built.coverageStatus}; ${errorCount} source warnings/errors. ${built.heuristicallyFilteredRows || 0} rows excluded by explicitly selected date-only filters.`;
     crossSearchResults.innerHTML = "";
     const panel = document.createElement("div");
     panel.className = "cross-file-result-card";
@@ -7279,6 +7319,10 @@
     coverage.style.whiteSpace = "pre-wrap";
     coverage.textContent = (built.sourceErrors || []).map(e => `${e.sourcePath}: ${e.errorMessage}`).join("\n");
     if (errorCount) crossSearchResults.appendChild(coverage);
+    const timeCoverage = document.createElement("pre");
+    timeCoverage.style.whiteSpace = "pre-wrap";
+    timeCoverage.textContent = (built.sourceTimeCoverage || []).map(s => `${s.sourcePath} [${s.sheet || ""}] — default timezone: ${s.timezone || "none"}; dated: ${s.datedMatches}; unresolved: ${s.unresolvedMatches}; timestamp fields: ${(s.timestampFields || []).join(", ")}`).join("\n");
+    crossSearchResults.appendChild(timeCoverage);
     const summary = document.createElement("pre");
     summary.style.whiteSpace = "pre-wrap";
     summary.textContent = latestBatchResults.map(r => `${r.indicator} — ${r.totalMatches} matching records (includes unresolved dates)`).join("\n");
@@ -7426,12 +7470,10 @@
         cacheDbPath: f.cacheDbPath || f.summary?.cacheDbPath || null,
       }));
 
-      // Typed IOC hunts use the persistent backend session, not the legacy
-      // 25k preview or FTS count gate. Date-only workflows retain existing options.
-      if (indicators.length > 0) {
-        await runTypedHunt(filesPayload, indicators, fromEpoch, toEpoch);
-        return;
-      }
+      // All Targeted Hunt requests use the same strict UTC/IOC session engine.
+      // Keep the older implementation below only for other legacy callers.
+      await runTypedHunt(filesPayload, indicators, fromEpoch, toEpoch);
+      return;
       invalidateHuntSession();
       // Register into backend universal_ioc so forensic export contains them
       try {
@@ -9438,6 +9480,8 @@
       alert(`Timestamp normalization failed: ${err}`)
     );
   });
+  document.getElementById("timezone-hunt-source-btn")?.addEventListener("click", () => copyMappingRuleToHunt("source"));
+  document.getElementById("timezone-hunt-case-btn")?.addEventListener("click", () => copyMappingRuleToHunt("case"));
   timezonePanelClose.addEventListener("click", () => {
     timezonePanel.classList.add("hidden");
   });

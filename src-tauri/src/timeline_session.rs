@@ -86,6 +86,10 @@ pub struct TimelineQuerySpec {
     pub match_any_timestamp_field: bool,
     #[serde(default)]
     pub include_access_time: bool,
+    #[serde(default)]
+    pub hide_benign_noise: bool,
+    #[serde(default)]
+    pub fse_high_risk_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +127,7 @@ pub struct TimelineBuildResult {
     pub indicator_results: Vec<BatchIndicatorResult>,
     pub undated_matches: usize,
     pub source_time_coverage: Vec<SourceTimeCoverage>,
+    pub heuristically_filtered_rows: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +316,7 @@ pub fn prepare_timeline_session_core(
         time::HuntTimePolicy::new(rule).map_err(|e| format!("Invalid source time rule for {path}: {e}"))?;
     }
     let mut source_time_coverage = Vec::new();
+    let mut heuristically_filtered_rows = 0usize;
     let total_sources = spec.targets.len();
     let mut successful_sources = 0;
     let mut total_matches = 0;
@@ -506,6 +512,15 @@ pub fn prepare_timeline_session_core(
                     .map_err(|e| format!("Prepare insert error: {e}"))?;
 
                 for mut ev in events {
+                    if clean_indicators.is_empty() && ev.row_num > 0 {
+                        let hide_noise = spec.hide_benign_noise && ev.raw_fields.get("norm_noise").is_some_and(|s| !s.trim().is_empty());
+                        let hide_low_risk = spec.fse_high_risk_only && analyst::is_fse_table(&columns)
+                            && !analyst::row_matches_fse_high_risk(&source_conn, ev.row_num, &analyst::fse_path_columns(&columns));
+                        if hide_noise || hide_low_risk {
+                            heuristically_filtered_rows += 1;
+                            continue;
+                        }
+                    }
                     // Reconstruct from actual evidence fields; do not inherit the
                     // legacy analyst's fallback that interpreted naive time as UTC.
                     let status = ev.raw_fields.get("stamp_status").map(String::as_str).unwrap_or("");
@@ -684,6 +699,7 @@ pub fn prepare_timeline_session_core(
         indicator_results,
         undated_matches,
         source_time_coverage,
+        heuristically_filtered_rows,
     })
 }
 
@@ -1359,6 +1375,24 @@ pub async fn export_unified_timeline_session_xlsx(
             coverage_sheet.write_string(r, 0, &err.source_path).map_err(|e| e.to_string())?;
             coverage_sheet.write_string(r, 2, &err.error_message).map_err(|e| e.to_string())?;
             r += 1;
+        }
+        let time_json: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_time_coverage'", [], |r| r.get(0))
+            .map_err(|e| format!("Read timestamp coverage: {e}"))?;
+        let time_coverage: Vec<SourceTimeCoverage> = serde_json::from_str(&time_json).map_err(|e| e.to_string())?;
+        let time_sheet = workbook.add_worksheet();
+        time_sheet.set_name("UTC COVERAGE").map_err(|e| e.to_string())?;
+        let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields"];
+        for (i,h) in headers.iter().enumerate() { time_sheet.write_string(0,i as u16,*h).map_err(|e| e.to_string())?; }
+        for (i,s) in time_coverage.iter().enumerate() {
+            let r = (i+1) as u32;
+            time_sheet.write_string(r,0,&s.source_path).map_err(|e| e.to_string())?;
+            time_sheet.write_string(r,1,&s.sheet).map_err(|e| e.to_string())?;
+            time_sheet.write_string(r,2,s.timezone.as_deref().unwrap_or("none")).map_err(|e| e.to_string())?;
+            time_sheet.write_string(r,3,s.date_convention.as_deref().unwrap_or("unspecified")).map_err(|e| e.to_string())?;
+            if let Some(year) = s.examiner_year { time_sheet.write_number(r,4,year as f64).map_err(|e| e.to_string())?; }
+            time_sheet.write_number(r,5,s.dated_matches as f64).map_err(|e| e.to_string())?;
+            time_sheet.write_number(r,6,s.unresolved_matches as f64).map_err(|e| e.to_string())?;
+            time_sheet.write_string(r,7,s.timestamp_fields.join(", ")).map_err(|e| e.to_string())?;
         }
         // Save atomically
         workbook

@@ -2136,70 +2136,32 @@ test("filterGridByIntel resolves file from correlatedEvents when attack chain fi
   assert.deepEqual([...matchingSpec.expression.values], [100]);
 });
 
-test("targeted hunt passes full UTC day bounds to backend and streams truncated exports in Rust", async () => {
-  const windowedCalls = [];
-  const exportCalls = [];
-
-  const app = bootApp({
-    commandHandlers: {
-      "plugin:dialog|save": async () => "C:\\exports\\hunted_2026_11_26.xlsx",
-      get_unified_batch_events_windowed: async (payload) => {
-        windowedCalls.push(payload);
-        return {
-          events: [
-            {
-              fileName: "Security.evtx",
-              path: "C:\\logs\\Security.evtx",
-              rowNum: 42,
-              epochMs: Date.parse("2026-11-26T14:22:00.000Z"),
-              utcText: "2026-11-26T14:22:00Z",
-              user: "admin",
-              host: "DC01",
-              action: "Logon",
-              details: "4624",
-              mitreTags: [],
-              rawFields: {},
-            },
-          ],
-          totalMatched: 85000,
-          truncated: true,
-          maxEvents: 25000,
-          scannedFiles: 1,
-        };
-      },
-      export_unified_multisheet_xlsx: async (payload) => {
-        exportCalls.push(payload);
-        return {
-          totalEvents: 85000,
-          sheetsWritten: ["Unified Timeline", "Security.evtx"],
-        };
-      },
+test("targeted hunt passes full UTC day bounds to the backend and exports the exact session", async () => {
+  const calls = [], exports = [];
+  const app = bootApp({commandHandlers:{
+    "plugin:dialog|save":async () => "C:\\exports\\hunted.xlsx",
+    prepare_unified_timeline_query:async args => {
+      calls.push(args);
+      return {sessionId:"date_only_session",totalMatches:85000,undatedMatches:2,totalSources:1,successfulSources:1,coverageStatus:"complete",indicatorResults:[]};
     },
-  });
+    query_unified_timeline_page:async args => ({sessionId:args.sessionId,page:args.page,totalCount:85000,events:[{fileName:"Security.evtx",path:"fixture",rowNum:42,epochMs:Date.parse("2026-11-26T14:22:00Z"),utcText:"2026-11-26T14:22:00Z",rawFields:{}}],hasMore:true}),
+    export_unified_timeline_session_xlsx:async args => { exports.push(args); return {totalExported:85000,destPath:args.destPath}; }
+  }});
   await loadFixture(app);
-
-  const fromInput = app.document.getElementById("hunting-time-from");
-  const toInput = app.document.getElementById("hunting-time-to");
-  const batchInput = app.document.getElementById("cross-batch-input");
-  fromInput.value = "2026-11-26";
-  toInput.value = "2026-11-26";
-  batchInput.value = "";
-
+  app.document.getElementById("hunting-time-from").value="2026-11-26";
+  app.document.getElementById("hunting-time-to").value="2026-11-26";
+  app.document.getElementById("cross-batch-input").value="";
+  app.document.getElementById("hunt-source-timezone").value="Europe/Berlin";
+  app.document.getElementById("hunt-any-timestamp").checked=true;
   await app.debug.runCrossBatchSearchForTest();
-
-  assert.equal(windowedCalls.length, 1, "must invoke get_unified_batch_events_windowed");
-  assert.equal(windowedCalls[0].fromEpochMs, Date.parse("2026-11-26T00:00:00.000Z"));
-  assert.equal(
-    windowedCalls[0].toEpochMs,
-    Date.parse("2026-11-26T23:59:59.999Z"),
-    "date-only To (UTC) must expand to end of day 23:59:59.999Z"
-  );
-
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].spec.fromEpoch,Date.parse("2026-11-26T00:00:00.000Z"));
+  assert.equal(calls[0].spec.toEpoch,Date.parse("2026-11-26T23:59:59.999Z"));
+  assert.equal(calls[0].spec.timeRule.timezone,"Europe/Berlin");
+  assert.equal(calls[0].spec.matchAnyTimestampField,true);
   await app.debug.exportHuntedTimelineForTest();
-  assert.equal(exportCalls.length, 1, "truncated export must call export_unified_multisheet_xlsx");
-  assert.equal(exportCalls[0].events, null, "truncated export must let Rust stream all rows directly");
-  assert.equal(exportCalls[0].fromEpochMs, Date.parse("2026-11-26T00:00:00.000Z"));
-  assert.equal(exportCalls[0].toEpochMs, Date.parse("2026-11-26T23:59:59.999Z"));
+  assert.equal(exports.length,1);
+  assert.equal(exports[0].sessionId,"date_only_session");
 });
 
 test("restoreOrRunIntelScan restores persisted threat chains without forcing a destructive rescan", async () => {
@@ -2431,12 +2393,12 @@ test("hunt time bounds and presets use true case bounds and parse UTC suffixes a
 
 test("Targeted Hunt options and Threat Enrichment platform/host filters work", async () => {
   let lastWindowedArgs = null;
+  let sessionEvents = [];
   const app = bootApp({
     commandHandlers: {
-      get_unified_batch_events_windowed: async (args) => {
-        lastWindowedArgs = args;
-        return {
-          events: [
+      prepare_unified_timeline_query: async (args) => {
+        lastWindowedArgs = args.spec;
+        sessionEvents = [
             {
               fileName: "messages-20261201.xz",
               path: "C:\\cases\\messages-20261201.xz",
@@ -2459,13 +2421,10 @@ test("Targeted Hunt options and Threat Enrichment platform/host filters work", a
               logSource: "cloudtrail",
               rawFields: {},
             },
-          ],
-          totalMatched: 2,
-          truncated: false,
-          maxEvents: 25000,
-          hiddenNoiseCount: 42,
-        };
+          ];
+        return {sessionId:"option_session",totalMatches:2,totalSources:2,successfulSources:2,coverageStatus:"complete",indicatorResults:[],heuristicallyFilteredRows:42};
       },
+      query_unified_timeline_page: async args => ({sessionId:args.sessionId,page:args.page,totalCount:2,events:sessionEvents,hasMore:false}),
     },
   });
   await loadFixture(app);

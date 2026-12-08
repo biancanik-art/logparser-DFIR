@@ -229,6 +229,19 @@
                     <input type="text" id="hunting-time-to" style="width:100%; box-sizing:border-box; font-size:12px; padding:6px 8px; border:1px solid var(--border); border-radius:4px; background:var(--bg); color:var(--text);" placeholder="YYYY-MM-DD HH:MM:SS" autocomplete="off" />
                   </div>
                 </div>
+                <div class="hunting-filter-toggles" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">
+                  <label>Default source timezone (only for local timestamps)
+                    <input id="hunt-source-timezone" type="text" placeholder="e.g. Europe/Berlin; blank = no assumption" />
+                  </label>
+                  <label>Date order
+                    <select id="hunt-source-date-order"><option value="">Unspecified</option><option value="day_first">DD/MM/YYYY</option><option value="month_first">MM/DD/YYYY</option></select>
+                  </label>
+                  <label>Year for yearless syslog
+                    <input id="hunt-source-year" type="number" min="1900" max="9999" placeholder="Only if verified" style="width:110px" />
+                  </label>
+                  <label><input id="hunt-any-timestamp" type="checkbox" checked /> Match any recognized timestamp field</label>
+                </div>
+                <div class="sidebar-note">Explicit offsets and epochs are preserved. Source-specific Data Mapping rules take precedence over the workspace default. Unresolved dates are retained separately in the hunt results.</div>
                 <div class="time-filter-presets" style="margin-top: 8px;">
                   <span class="preset-label">Presets:</span>
                   <button type="button" class="btn-time-preset" id="hunting-preset-full">Full Range</button>
@@ -242,7 +255,7 @@
                     <span>Hide benign daemon noise</span>
                   </label>
                   <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;" title="Include AccessTime/atime-only hits on FileSystemEnumeration / MFT tables">
-                    <input type="checkbox" id="hunting-include-atime-chk" />
+                    <input type="checkbox" id="hunting-include-atime-chk" checked />
                     <span>Include AccessTime (FSE)</span>
                   </label>
                   <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;" title="Restrict FileSystemEnumeration rows to high-risk persistence/staging paths (/etc, /tmp, /var/tmp, /dev/shm, /root, .ssh, /opt, salt, cron, AppData, ProgramData)">
@@ -849,7 +862,9 @@
                 </select>
               </label>
               <button id="timezone-utc-btn" class="btn">Already UTC</button>
-              <button id="timezone-normalize-btn" class="btn btn-primary">Use timezone</button>
+              <button id="timezone-normalize-btn" class="btn btn-primary">Normalize active source</button>
+              <button id="timezone-hunt-source-btn" class="btn btn-small" type="button">Use for active source in hunt</button>
+              <button id="timezone-hunt-case-btn" class="btn btn-small" type="button">Use as workspace hunt default</button>
             </div>
           </section>
         </div>
