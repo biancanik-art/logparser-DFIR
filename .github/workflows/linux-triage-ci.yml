@@ -1,0 +1,63 @@
+name: Linux triage regression checks
+
+on:
+  push:
+    branches:
+      - fix/linux-triage-ingest-coverage
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-triage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check frontend/app.js
+      - run: node --test frontend/tests/guided-query-flow.test.cjs frontend/tests/ai-evidence-assistant.test.cjs
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            runtime: linux-x64
+          - os: windows-latest
+            runtime: windows-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/resources/models
+            src-tauri/resources/llama-cpp-runtime
+          key: offline-ai-runtime-${{ matrix.runtime }}-b12080-minilm-53aa5117-be50c362-953f9c0d
+      - run: python scripts/fetch_llm_resources.py
+      - run: python scripts/fetch_llama_runtime.py --platform ${{ matrix.runtime }}
+      - name: Compile Rust tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --tests --lib --no-run
+      - name: Run Rust tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --tests --lib
