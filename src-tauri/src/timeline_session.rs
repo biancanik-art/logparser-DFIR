@@ -78,6 +78,14 @@ pub struct TimelineQuerySpec {
     pub sort_column: Option<String>,
     #[serde(default)]
     pub sort_desc: bool,
+    #[serde(default)]
+    pub time_rule: time::HuntTimeRule,
+    #[serde(default)]
+    pub source_time_rules: HashMap<String, time::HuntTimeRule>,
+    #[serde(default = "default_include_undated")]
+    pub match_any_timestamp_field: bool,
+    #[serde(default)]
+    pub include_access_time: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +122,20 @@ pub struct TimelineBuildResult {
     pub snapshot_id: String,
     pub indicator_results: Vec<BatchIndicatorResult>,
     pub undated_matches: usize,
+    pub source_time_coverage: Vec<SourceTimeCoverage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTimeCoverage {
+    pub source_path: String,
+    pub sheet: String,
+    pub timezone: Option<String>,
+    pub date_convention: Option<String>,
+    pub examiner_year: Option<i32>,
+    pub timestamp_fields: Vec<String>,
+    pub dated_matches: usize,
+    pub unresolved_matches: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +306,11 @@ pub fn prepare_timeline_session_core(
         .map_err(|e| format!("Failed to open session db {}: {e}", session_db_path.display()))?;
     init_session_db(&session_conn).map_err(|e| format!("Failed to init session db: {e}"))?;
 
+    time::HuntTimePolicy::new(&spec.time_rule).map_err(|e| format!("Invalid workspace time rule: {e}"))?;
+    for (path, rule) in &spec.source_time_rules {
+        time::HuntTimePolicy::new(rule).map_err(|e| format!("Invalid source time rule for {path}: {e}"))?;
+    }
+    let mut source_time_coverage = Vec::new();
     let total_sources = spec.targets.len();
     let mut successful_sources = 0;
     let mut total_matches = 0;
@@ -363,15 +390,46 @@ pub fn prepare_timeline_session_core(
             }
         };
 
-        // Timestamp normalization check
-        if !row_time_available(&source_conn).unwrap_or(false) {
-            let _ = time::normalize_timestamp_column_with_options(
-                &mut source_conn,
-                &columns,
-                None,
-                None,
-            );
+        // Bind examiner mappings to their source, and resolve UTC within this
+        // session without replacing original values or trusting legacy UTC guesses.
+        let (bound_column, stored_rule) = match time::validated_hunt_time_rule(&source_conn, &columns) {
+            Ok(binding) => binding,
+            Err(e) => {
+                source_errors.push(SourceCoverageError {
+                    source_path: target.path.clone(), sheet: Some(sheet_name.clone()),
+                    error_message: format!("Existing timestamp normalization not reused: {e}"),
+                });
+                (None, time::HuntTimeRule::default())
+            }
+        };
+        let fallback = stored_rule.overlay(&spec.time_rule);
+        let source_rule = spec.source_time_rules.get(&target.path)
+            .map(|r| r.overlay(&fallback)).unwrap_or(fallback);
+        let time_policy = time::HuntTimePolicy::new(&source_rule)
+            .map_err(|e| format!("Time rule for {}: {e}", target.path))?;
+        let primary = bound_column.or_else(|| time::resolved_timestamp_column(&source_conn, &columns).ok().map(|c| c.sql_name));
+        let mut timestamp_fields = Vec::new();
+        if let Some(primary) = primary { timestamp_fields.push(primary); }
+        if columns.iter().any(|c| c.sql_name == "norm_time") && !timestamp_fields.iter().any(|c| c == "norm_time") {
+            timestamp_fields.push("norm_time".into());
         }
+        if spec.match_any_timestamp_field {
+            for field in analyst::candidate_timestamp_columns_with_options(&source_conn, &columns, spec.include_access_time) {
+                if !timestamp_fields.contains(&field) { timestamp_fields.push(field); }
+            }
+        }
+        timestamp_fields.retain(|name| {
+            let n = name.to_ascii_lowercase();
+            // Derived diagnostics and collection/import times are not activity times.
+            !["original_stamp", "stamp_status", "year_hint", "previous_stamp_hint", "journal_monotonic_us",
+                "raw_evidence", "occurred_at", "ingested_at", "imported_at", "completed_at"].contains(&n.as_str())
+                && !n.contains("acquisition") && !n.contains("collection_time") && !n.contains("timestamp_status")
+        });
+        let mut time_coverage = SourceTimeCoverage {
+            source_path: target.path.clone(), sheet: sheet_name.clone(), timezone: source_rule.timezone.clone(),
+            date_convention: source_rule.date_convention.clone(), examiner_year: source_rule.year,
+            timestamp_fields: timestamp_fields.clone(), dated_matches: 0, unresolved_matches: 0,
+        };
 
         let candidate_rows = match find_candidate_rows_complete(&source_conn, &columns, &clean_indicators) {
             Ok(rows) => rows,
@@ -448,9 +506,42 @@ pub fn prepare_timeline_session_core(
                     .map_err(|e| format!("Prepare insert error: {e}"))?;
 
                 for mut ev in events {
-                    if ev.raw_fields.get("stamp_status").is_some_and(|s| s.starts_with("unresolved") || s == "continuation_undated") {
-                        ev.epoch_ms = None;
-                        ev.utc_text = None;
+                    // Reconstruct from actual evidence fields; do not inherit the
+                    // legacy analyst's fallback that interpreted naive time as UTC.
+                    let status = ev.raw_fields.get("stamp_status").map(String::as_str).unwrap_or("");
+                    let mut resolved = Vec::<(String, time::HuntResolvedStamp)>::new();
+                    if status == "unresolved_local" || status == "unresolved_year" {
+                        if let Some(original) = ev.raw_fields.get("original_stamp") {
+                            if let Some(stamp) = time_policy.resolve(original, ev.row_num, false, status == "unresolved_year") {
+                                resolved.push(("original_stamp".into(), stamp));
+                            }
+                        }
+                    } else if !status.starts_with("unresolved") && status != "continuation_undated" {
+                        for field in &timestamp_fields {
+                            let col = columns.iter().find(|c| c.sql_name == *field);
+                            let name = col.map(|c| c.original_name.as_str()).unwrap_or(field);
+                            let Some(value) = ev.raw_fields.get(name).or_else(|| ev.raw_fields.get(field)) else { continue; };
+                            let label = name.to_ascii_lowercase();
+                            let declared_utc = label.ends_with("_utc") || label.contains("(utc)") || label == "utctime" || label == "utc_time";
+                            if let Some(stamp) = time_policy.resolve(value, ev.row_num, declared_utc, false) {
+                                resolved.push((name.to_string(), stamp));
+                            }
+                        }
+                    }
+                    let in_window = |epoch: i64| spec.from_epoch.is_none_or(|from| epoch >= from) && spec.to_epoch.is_none_or(|to| epoch <= to);
+                    let selected = if spec.from_epoch.is_some() || spec.to_epoch.is_some() {
+                        resolved.iter().find(|(_, stamp)| in_window(stamp.epoch_ms))
+                    } else { resolved.first() };
+                    if selected.is_none() && !resolved.is_empty() { continue; }
+                    ev.epoch_ms = selected.map(|(_, stamp)| stamp.epoch_ms);
+                    ev.utc_text = selected.map(|(_, stamp)| stamp.utc_text.clone());
+                    if let Some((field, stamp)) = selected {
+                        ev.raw_fields.insert("hunt_timestamp_field".into(), field.clone());
+                        ev.raw_fields.insert("hunt_timestamp_status".into(), stamp.status.clone());
+                        if let Some(zone) = &stamp.timezone { ev.raw_fields.insert("hunt_timezone".into(), zone.clone()); }
+                        ev.raw_fields.insert("hunt_resolved_timestamps".into(), serde_json::to_string(&resolved).map_err(|e| e.to_string())?);
+                    } else {
+                        ev.raw_fields.insert("hunt_timestamp_status".into(), "unresolved_or_absent".into());
                     }
                     let epoch = ev.epoch_ms;
                     // If time bounds are requested, evaluate here
@@ -474,7 +565,10 @@ pub fn prepare_timeline_session_core(
                     }
 
                     if epoch.is_none() && !spec.include_undated { continue; }
-                    if epoch.is_none() { undated_matches += 1; }
+                    if epoch.is_none() {
+                        undated_matches += 1;
+                        time_coverage.unresolved_matches += 1;
+                    } else { time_coverage.dated_matches += 1; }
                     let time_status = if epoch.is_some() { 0 } else { 1 };
                     if let Some(hits) = hit_map.get(&ev.row_num) {
                         let matched: Vec<&str> = hits.iter().map(|&i| clean_indicators[i].as_str()).collect();
@@ -533,7 +627,8 @@ pub fn prepare_timeline_session_core(
         }
         successful_sources += 1;
         total_matches += source_match_count;
-        per_source_counts.insert(target.path.clone(), source_match_count);
+        per_source_counts.entry(target.path.clone()).and_modify(|n| *n += source_match_count).or_insert(source_match_count);
+        source_time_coverage.push(time_coverage);
 
         let progress = TimelineBuildProgress {
             session_id: session_id.to_string(),
@@ -565,6 +660,9 @@ pub fn prepare_timeline_session_core(
     session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('source_counts', ?1)",
         [serde_json::to_string(&per_source_counts).map_err(|e| e.to_string())?])
         .map_err(|e| format!("Persist source counts: {e}"))?;
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('source_time_coverage', ?1)",
+        [serde_json::to_string(&source_time_coverage).map_err(|e| e.to_string())?])
+        .map_err(|e| format!("Persist timestamp coverage: {e}"))?;
     let snapshot_id = format!(
         "snap_{:x}",
         SystemTime::now()
@@ -585,6 +683,7 @@ pub fn prepare_timeline_session_core(
         snapshot_id,
         indicator_results,
         undated_matches,
+        source_time_coverage,
     })
 }
 

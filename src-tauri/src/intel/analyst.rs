@@ -2068,7 +2068,7 @@ fn candidate_timestamp_columns(conn: &Connection, columns: &[ColumnMeta]) -> Vec
     candidate_timestamp_columns_with_options(conn, columns, true)
 }
 
-fn candidate_timestamp_columns_with_options(
+pub(crate) fn candidate_timestamp_columns_with_options(
     conn: &Connection,
     columns: &[ColumnMeta],
     include_access_time: bool,
@@ -3339,7 +3339,11 @@ pub fn extract_correlated_events_for_rows_windowed_with_options(
 
     let mut select_sql = String::new();
     for c in &selected_cols {
-        select_sql.push_str(&format!(", r.{}", db::quote_ident(c)));
+        if columns.iter().any(|meta| meta.sql_name == *c && meta.inferred_type == "blob") {
+            select_sql.push_str(&format!(", r.{}", db::quote_ident(c)));
+        } else {
+            select_sql.push_str(&format!(", CAST(r.{} AS TEXT)", db::quote_ident(c)));
+        }
     }
 
     let limit_clause = if let Some(cap) = max_events {

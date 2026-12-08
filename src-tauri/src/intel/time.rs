@@ -860,7 +860,7 @@ fn slash_date_evidence(value: &str) -> Option<SlashDateEvidence> {
 /// timestamps until a timezone is supplied. As a final fallback, a single imported column whose
 /// inferred type is timestamp-like is unambiguous enough to analyze; multiple candidates require
 /// the user to choose in the optional Data mapping panel.
-fn resolved_timestamp_column(conn: &Connection, columns: &[ColumnMeta]) -> Result<ColumnMeta> {
+pub(crate) fn resolved_timestamp_column(conn: &Connection, columns: &[ColumnMeta]) -> Result<ColumnMeta> {
     const AUTOMATIC_CONFIDENCE: f64 = 0.75;
     db::create_column_roles_table(conn)?;
     let recorded: Option<(String, String, f64)> = conn
@@ -1227,6 +1227,101 @@ fn parse_naive(value: &str, date_convention: Option<DateConvention>) -> Option<N
 }
 
 /// Robustly parse a timestamp string for unified display and correlation, defaulting to UTC if naive.
+/// Examiner-supplied defaults for a hunt; applied only to timestamps lacking
+/// an explicit offset/epoch. RFC3164 years are never inferred from acquisition dates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HuntTimeRule {
+    pub timezone: Option<String>,
+    pub date_convention: Option<String>,
+    pub year: Option<i32>,
+}
+impl HuntTimeRule {
+    pub fn overlay(&self, fallback: &Self) -> Self {
+        Self {
+            timezone: self.timezone.clone().or_else(|| fallback.timezone.clone()),
+            date_convention: self.date_convention.clone().or_else(|| fallback.date_convention.clone()),
+            year: self.year.or(fallback.year),
+        }
+    }
+}
+
+pub struct HuntTimePolicy {
+    resolver: Option<TimezoneResolver>,
+    convention: Option<DateConvention>,
+    year: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HuntResolvedStamp {
+    pub epoch_ms: i64,
+    pub utc_text: String,
+    pub status: String,
+    pub timezone: Option<String>,
+}
+
+impl HuntTimePolicy {
+    pub fn new(rule: &HuntTimeRule) -> Result<Self> {
+        if let Some(year) = rule.year {
+            if !(1900..=9999).contains(&year) { bail!("RFC3164 year must be between 1900 and 9999"); }
+        }
+        Ok(Self {
+            resolver: rule.timezone.as_deref().map(TimezoneResolver::from_answer).transpose()?,
+            convention: rule.date_convention.as_deref().map(DateConvention::from_answer).transpose()?,
+            year: rule.year,
+        })
+    }
+
+    pub fn resolve(&self, value: &str, row_num: i64, declared_utc: bool, yearless: bool) -> Option<HuntResolvedStamp> {
+        let parsed = if yearless {
+            let year = self.year?;
+            let expanded = format!("{year} {}", value.trim());
+            match NaiveDateTime::parse_from_str(&expanded, "%Y %b %e %H:%M:%S") {
+                Ok(naive) => ParsedTimestamp::Naive(naive),
+                Err(_) => return None,
+            }
+        } else {
+            parse_timestamp(value, self.convention)
+        };
+        let (utc, status, timezone) = match parsed {
+            ParsedTimestamp::Absolute { utc, parse_status } => (utc, parse_status.to_string(), None),
+            ParsedTimestamp::Naive(naive) if declared_utc => (
+                DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc),
+                "source_column_declared_utc".to_string(), Some("UTC".into())),
+            ParsedTimestamp::Naive(naive) => {
+                let resolver = self.resolver.as_ref()?;
+                let utc = resolver.apply(naive, value, row_num).ok()?;
+                let status = if yearless {
+                    format!("examiner_supplied_year;{}", resolver.parse_status())
+                } else { resolver.parse_status().to_string() };
+                (utc, status, Some(resolver.label().to_string()))
+            }
+            _ => return None,
+        };
+        Some(HuntResolvedStamp {
+            epoch_ms: utc.timestamp_millis(),
+            utc_text: utc.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            status,
+            timezone,
+        })
+    }
+}
+
+/// Reuse only source rules with a valid import/schema binding. Do not copy
+/// arbitrary cached _row_time rows or apply one source's timezone to another.
+pub(crate) fn validated_hunt_time_rule(conn: &Connection, columns: &[ColumnMeta]) -> Result<(Option<String>, HuntTimeRule)> {
+    let Some(binding) = load_row_time_binding(conn)? else {
+        return Ok((None, HuntTimeRule::default()));
+    };
+    require_row_time_binding(conn, columns, &binding.source_column)?;
+    let rule = conn.query_row(
+        "SELECT timezone_applied, date_convention FROM _row_time_info ORDER BY rowid DESC LIMIT 1",
+        [], |row| Ok(HuntTimeRule { timezone: row.get(0)?, date_convention: row.get(1)?, year: None }),
+    )?;
+    Ok((Some(binding.source_column), rule))
+}
+
 pub fn parse_flexible_timestamp(value: &str, default_to_utc: bool) -> (Option<i64>, Option<String>) {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -2054,5 +2149,23 @@ mod tests {
 
         let utc_from_compound = compound.apply(naive, "2026-11-20 15:30:00", 1).unwrap();
         assert_eq!(utc_from_compound.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "2026-11-20T20:30:00Z");
+    }
+}
+
+#[cfg(test)]
+mod hunt_time_policy_tests {
+    use super::*;
+    #[test]
+    fn hunt_policy_preserves_absolute_and_resolves_examiner_local_dates() {
+        let rule = HuntTimeRule { timezone: Some("Europe/Berlin".into()), date_convention: Some("day_first".into()), year: Some(2026) };
+        let policy = HuntTimePolicy::new(&rule).unwrap();
+        assert_eq!(policy.resolve("2026-07-01 12:00:00", 1, false, false).unwrap().utc_text, "2026-07-01T10:00:00Z");
+        assert_eq!(policy.resolve("2026-12-01 12:00:00", 1, false, false).unwrap().utc_text, "2026-12-01T11:00:00Z");
+        assert_eq!(policy.resolve("2026-07-01T12:00:00Z", 1, false, false).unwrap().utc_text, "2026-07-01T12:00:00Z");
+        assert_eq!(policy.resolve("Dec  4 12:00:00", 1, false, true).unwrap().utc_text, "2026-12-04T11:00:00Z");
+        assert!(policy.resolve("2026-10-25 02:30:00", 1, false, false).is_none());
+        let none = HuntTimePolicy::new(&HuntTimeRule::default()).unwrap();
+        assert!(none.resolve("2026-07-01 12:00:00", 1, false, false).is_none());
+        assert!(none.resolve("Dec  4 12:00:00", 1, false, true).is_none());
     }
 }

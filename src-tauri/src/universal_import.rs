@@ -474,9 +474,21 @@ pub fn extract_normalized_fields(
     let mut norm_process = None;
     let mut norm_req_id = None;
 
-    if let Some(value) = raw_fields.get("timestamp").or_else(|| raw_fields.get("norm_time")) {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
-            norm_time = Some(dt.with_timezone(&Utc).to_rfc3339());
+    // Only canonical/recognized absolute event timestamps are normalized at
+    // ingestion. Naive fields remain untouched for examiner/source timezone rules.
+    if !raw_fields.get("stamp_status").is_some_and(|s| s.starts_with("unresolved") || s == "continuation_undated") {
+        let policy = crate::intel::time::HuntTimePolicy::new(&crate::intel::time::HuntTimeRule::default()).expect("empty time policy");
+        let preferred = ["timestamp", "norm_time", "timegenerated", "eventtime", "event_time", "event_timestamp", "@timestamp", "datetime", "date_time_utc_24hr", "time"];
+        for wanted in preferred {
+            let mut candidates: Vec<_> = raw_fields.iter().filter(|(k,_)| k.eq_ignore_ascii_case(wanted)).collect();
+            candidates.sort_by(|a,b| a.0.cmp(b.0));
+            for (_, value) in candidates {
+                if let Some(stamp) = policy.resolve(value, 0, wanted == "date_time_utc_24hr", false) {
+                    norm_time = Some(stamp.utc_text);
+                    break;
+                }
+            }
+            if norm_time.is_some() { break; }
         }
     }
     for (k, v) in raw_fields {
@@ -484,24 +496,6 @@ pub fn extract_normalized_fields(
         let val = v.trim();
         if val.is_empty() {
             continue;
-        }
-
-        if norm_time.is_none()
-            && !raw_fields.get("stamp_status").is_some_and(|s| s.starts_with("unresolved") || s == "continuation_undated")
-            && (lk.contains("time")
-                || lk.contains("timestamp")
-                || lk == "date"
-                || lk.ends_with("_at")
-                || lk.contains("utctime")
-                || lk.contains("timegenerated"))
-        {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(val) {
-                norm_time = Some(dt.with_timezone(&Utc).to_rfc3339());
-            } else if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(val, "%Y-%m-%d %H:%M:%S") {
-                norm_time = Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).to_rfc3339());
-            } else {
-                norm_time = Some(val.to_string());
-            }
         }
 
         if norm_ip.is_none()
