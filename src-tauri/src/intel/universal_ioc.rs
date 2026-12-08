@@ -258,7 +258,7 @@ impl CidrMatcher {
 /// Parse complete address tokens, including bracketed IPv6 and IPv4:port.
 /// Never infer addresses from arbitrary hexadecimal substrings.
 fn addresses_in(value: &str) -> impl Iterator<Item = IpAddr> + '_ {
-    value.split(|c: char| !(c.is_ascii_hexdigit() || c == '.' || c == ':'))
+    value.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-')))
         .filter_map(|token| {
             let token = token.trim_matches('.');
             if let Ok(ip) = token.parse::<IpAddr>() { return Some(ip); }

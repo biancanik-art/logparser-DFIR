@@ -2556,3 +2556,26 @@ test("Targeted Hunt options and Threat Enrichment platform/host filters work", a
 
 
 
+
+test("typed hunt uses backend session and exports that exact session", async () => {
+  const calls = [];
+  const exports = [];
+  const app = bootApp({commandHandlers: {
+    prepare_unified_timeline_query: async (args) => {
+      calls.push(args);
+      return {sessionId:"session_test", totalMatches: 800, undatedMatches: 2, totalSources:1, successfulSources:1, coverageStatus:"partial", sourceErrors:[{sourcePath:"fixture",errorMessage:"raw-only"}], indicatorResults:[{indicator:"regex:token{1,2}", totalMatches:800}]};
+    },
+    query_unified_timeline_page: async (args) => ({sessionId:args.sessionId,page:args.page,totalCount:800,events:[{fileName:"fixture",path:"fixture",rowNum:1,epochMs:null,utcText:null,rawFields:{}}],hasMore:true,coverageStatus:"partial"}),
+    "plugin:dialog|save": async () => "C:\\exports\\session.xlsx",
+    export_unified_timeline_session_xlsx: async (args) => {exports.push(args);return {totalExported:800,destPath:args.destPath};},
+  }});
+  await loadFixture(app);
+  app.document.getElementById("cross-batch-input").value = "regex:token{1,2}";
+  await app.debug.runCrossBatchSearchForTest();
+  assert.equal(calls.length,1);
+  assert.deepEqual([...calls[0].spec.indicators],["regex:token{1,2}"]);
+  assert.equal(calls[0].spec.includeUndated,true);
+  await app.debug.exportHuntedTimelineForTest();
+  assert.equal(exports.length,1);
+  assert.equal(exports[0].sessionId,"session_test");
+});

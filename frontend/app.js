@@ -5718,7 +5718,7 @@
           filters: [
             {
               name: "All Supported Forensic Logs",
-              extensions: ["json", "jsonl", "ndjson", "gz", "xz", "bz2", "zip", "csv", "tsv", "tab", "evtx", "log", "syslog", "txt", "xml", "xlsx", "xls", "xlsm", "xlsb", "ods"]
+              extensions: ["json", "jsonl", "ndjson", "gz", "xz", "bz2", "zip", "tar", "tgz", "txz", "tbz2", "journal", "db", "sqlite", "sqlite3", "csv", "tsv", "tab", "evtx", "log", "syslog", "txt", "xml", "xlsx", "xls", "xlsm", "xlsb", "ods"]
             },
             { name: "JSON & JSONL", extensions: ["json", "jsonl", "ndjson", "gz"] },
             { name: "Windows Event Logs (EVTX)", extensions: ["evtx"] },
@@ -5740,6 +5740,7 @@
         return null;
       }
 
+      if (paths.some(p => !loadedFiles.some(f => f.path === p))) invalidateHuntSession();
       // Track all picked files
       paths.forEach((p, idx) => {
         const name = p.split(/[\\/]/).pop();
@@ -7303,6 +7304,33 @@
     }).map(t => t.trim()).filter(t => t && !t.startsWith("#"));
     return [...new Set(values)];
   }
+
+  async function saveNamedCaseIocs() {
+    const name = document.getElementById("case-ioc-name")?.value?.trim();
+    if (!name) { alert("Enter a case / workspace name."); return; }
+    const indicators = parseBatchIndicatorsFromText(crossBatchInput?.value || "");
+    if (!await requestConfirmation(`Save / replace the local IOC list for case "${name}" (${indicators.length} indicators)?`)) return;
+    try {
+      await invoke("save_case_ioc_list", {name, indicators, sourcePaths: loadedFiles.map(f => f.path)});
+      alert(`Saved ${indicators.length} indicators for "${name}".`);
+    } catch (e) { alert(String(e)); }
+  }
+  async function loadNamedCaseIocs() {
+    const name = document.getElementById("case-ioc-name")?.value?.trim();
+    if (!name) { alert("Enter a case / workspace name."); return; }
+    try {
+      const saved = await invoke("load_case_ioc_list", {name});
+      const current = loadedFiles.map(f=>f.path).sort();
+      const previous = [...(saved.sourcePaths || [])].sort();
+      if (JSON.stringify(current) !== JSON.stringify(previous) &&
+        !await requestConfirmation("The saved list was associated with a different source set. Load the IOC list into the current workspace?")) return;
+      invalidateHuntSession();
+      crossBatchInput.value = saved.indicators.join("\n");
+      if (crossBatchCountHint) crossBatchCountHint.textContent = `${saved.indicators.length} indicators detected`;
+    } catch (e) { alert(String(e)); }
+  }
+  document.getElementById("case-ioc-save")?.addEventListener("click", saveNamedCaseIocs);
+  document.getElementById("case-ioc-load")?.addEventListener("click", loadNamedCaseIocs);
 
   function getTimelineFilterOptions() {
     return {
@@ -10569,6 +10597,30 @@
     uIocTableFilter.addEventListener("input", renderUniversalIocsTable);
   }
 
+  // The legacy active-file audit remains available; case-wide scans use the
+  // same typed, paginated engine as Targeted Hunt.
+  if (runUScanBtn && runUScanBtn.parentElement) {
+    const caseBtn = document.createElement("button");
+    caseBtn.className = "btn btn-small";
+    caseBtn.textContent = "Run case-wide IOC scan";
+    runUScanBtn.parentElement.appendChild(caseBtn);
+    caseBtn.addEventListener("click", async () => {
+      const active = uLoadedIocs.filter(i => i.enabled && !i.isExclusion);
+      if (!active.length) { alert("No enabled non-exclusion IOCs."); return; }
+      const typed = active.map(i => {
+        const val = i.value || "";
+        const type = i.iocType || "";
+        if (type === "regex") return val.startsWith("regex:") ? val : "regex:" + val;
+        if (["ip","cidr","domain","url","username","hostname","email","hash","path","filename"].includes(type)) return type + ":" + val;
+        return "literal:" + val;
+      });
+      if (!await requestConfirmation("Run these enabled IOCs across all loaded evidence? Exclusion entries are not applied as suppression rules.")) return;
+      crossBatchInput.value = typed.join("\n");
+      await runCrossBatchSearch();
+      switchTab("tab-correlation");
+    });
+    runUScanBtn.title = "Legacy active-file IOC audit";
+  }
   // Run Universal Scan
   if (runUScanBtn) {
     runUScanBtn.addEventListener("click", async () => {
@@ -10601,7 +10653,7 @@
         alert(`Error executing scan: ${err}`);
       } finally {
         runUScanBtn.disabled = false;
-        runUScanBtn.textContent = "🚀 Run IOC Scan";
+        runUScanBtn.textContent = "Run active-file IOC scan";
       }
     });
   }

@@ -75,6 +75,8 @@ pub fn run() {
             commands::export_ioc_overlap_file,
             commands::export_batch_iocs_file,
             commands::export_text_file,
+            commands::save_case_ioc_list,
+            commands::load_case_ioc_list,
             commands::get_unified_ioc_events,
             commands::get_unified_batch_events,
             commands::get_unified_batch_events_windowed,

@@ -2788,7 +2788,7 @@ pub async fn cross_search_batch_files(
         let mut clean_indicators: Vec<String> = Vec::new();
         for ind in indicators {
             let trimmed = ind.trim().to_string();
-            if !trimmed.is_empty() && !clean_indicators.iter().any(|existing| existing.eq_ignore_ascii_case(&trimmed)) {
+            if !trimmed.is_empty() && !clean_indicators.iter().any(|existing| existing == &trimmed) {
                 clean_indicators.push(trimmed);
             }
         }
@@ -3445,6 +3445,57 @@ pub async fn export_batch_iocs_file(
     })
     .await
     .map_err(|e| format!("export batch iocs task join error: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedCaseIocList {
+    pub name: String,
+    pub indicators: Vec<String>,
+    pub source_paths: Vec<String>,
+    pub saved_at: String,
+}
+fn case_ioc_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err("Case name must contain 1–128 characters".into());
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("case-iocs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let digest = Sha256::digest(name.as_bytes());
+    Ok(dir.join(format!("{digest:x}.json")))
+}
+#[tauri::command]
+pub async fn save_case_ioc_list(app: AppHandle, name: String, indicators: Vec<String>, source_paths: Vec<String>) -> Result<SavedCaseIocList, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        if indicators.len() > 100_000 || indicators.iter().map(|s| s.len()).sum::<usize>() > 16 * 1024 * 1024 {
+            return Err("IOC list exceeds local storage limits".into());
+        }
+        crate::intel::universal_ioc::HuntMatcher::compile(&indicators).map_err(|e| e.to_string())?;
+        let path = case_ioc_path(&app, &name)?;
+        let saved = SavedCaseIocList {
+            name: name.trim().to_string(), indicators, source_paths, saved_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let parent = path.parent().ok_or("Case list parent is missing")?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &saved).map_err(|e| e.to_string())?;
+        temp.flush().map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(&path).map_err(|e| e.to_string())?;
+        Ok(saved)
+    }).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn load_case_ioc_list(app: AppHandle, name: String) -> Result<SavedCaseIocList, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = case_ioc_path(&app, &name)?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("Cannot load case IOC list: {e}"))?;
+        let saved: SavedCaseIocList = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if saved.name != name.trim() { return Err("Case IOC list identity mismatch".into()); }
+        Ok(saved)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

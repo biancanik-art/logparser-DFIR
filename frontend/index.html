@@ -263,6 +263,12 @@
                   <button id="cross-batch-clear-btn" class="btn btn-small" type="button">Clear List</button>
                   <span id="cross-batch-count-hint" class="sidebar-note" style="margin-left:auto;">0 indicators detected</span>
                 </div>
+                <div class="hunting-ioc-actions" style="flex-wrap:wrap">
+                  <input id="case-ioc-name" type="text" maxlength="128" placeholder="Case / workspace name" aria-label="Case / workspace name" />
+                  <button id="case-ioc-save" type="button" class="btn btn-small">Save case IOC list</button>
+                  <button id="case-ioc-load" type="button" class="btn btn-small">Load case IOC list</button>
+                </div>
+                <div class="sidebar-note">One IOC per line. Optional prefixes: ip:, cidr:, domain:, url:, user:, hash:, regex:, literal:, case:. Saved lists remain local to the examiner's application data.</div>
               </div>
             </div>
 

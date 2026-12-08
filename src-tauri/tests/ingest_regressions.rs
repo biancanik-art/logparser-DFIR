@@ -391,3 +391,48 @@ fn glibc_login_and_sqlite_artifacts_are_searchable() {
     assert_eq!(fts_hits(&conn,"\"contoso.com\""),1);
     assert_eq!(std::fs::read(&path).unwrap(),before);
 }
+
+#[test]
+fn systemd_regular_and_compact_entries_are_reconstructed() {
+    let dir = temp_dir("journal_layout");
+    for compact in [false,true] {
+        let path = dir.join(if compact {"compact.journal"} else {"regular.journal"});
+        let mut bytes = vec![0u8;208];
+        bytes[..8].copy_from_slice(b"LPKSHHRH");
+        let flags: u32 = if compact {16|2} else {2};
+        bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+        bytes[88..96].copy_from_slice(&208u64.to_le_bytes());
+        let data_offset = bytes.len() as u64;
+        let payload = b"MESSAGE=IOC contoso.com";
+        let mut data = vec![0u8;if compact {72} else {64}];
+        data[0] = 1;
+        data[1] = 2;
+        data.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        data.extend_from_slice(&lz4_flex::block::compress(payload));
+        let size = data.len() as u64;
+        data[8..16].copy_from_slice(&size.to_le_bytes());
+        bytes.extend(data);
+        while bytes.len()%8 != 0 {bytes.push(0);}
+        let entry_offset = bytes.len() as u64;
+        let mut entry = vec![0u8;if compact {68} else {80}];
+        entry[0] = 3;
+        let size = entry.len() as u64;
+        entry[8..16].copy_from_slice(&size.to_le_bytes());
+        entry[16..24].copy_from_slice(&1u64.to_le_bytes());
+        entry[24..32].copy_from_slice(&1796077670000000u64.to_le_bytes());
+        if compact {entry[64..68].copy_from_slice(&(data_offset as u32).to_le_bytes());}
+        else {entry[64..72].copy_from_slice(&data_offset.to_le_bytes());}
+        bytes.extend(entry);
+        let arena = bytes.len() as u64 - 208;
+        bytes[96..104].copy_from_slice(&arena.to_le_bytes());
+        bytes[136..144].copy_from_slice(&entry_offset.to_le_bytes());
+        bytes[152..160].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&path,bytes).unwrap();
+        let (conn,result) = import(&path);
+        assert_eq!(result.row_count,1);
+        assert!(result.warning.is_none(),"{:?}",result.warning);
+        assert_eq!(fts_hits(&conn,"\"contoso.com\""),1);
+        let utc: String = conn.query_row("SELECT norm_time FROM rows LIMIT 1",[],|r|r.get(0)).unwrap();
+        assert!(utc.starts_with("2026-11-30T22:27:50"));
+    }
+}
