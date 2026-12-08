@@ -2798,7 +2798,7 @@ pub async fn cross_search_batch_files(
         let mut results: Vec<BatchIndicatorResult> = clean_indicators.iter()
             .map(|indicator| BatchIndicatorResult {
                 indicator: indicator.clone(),
-                indicator_type: crate::intel::universal_ioc::auto_detect_ioc_type(indicator).as_str().to_string(),
+                indicator_type: crate::intel::universal_ioc::hunt_indicator_type(indicator).0.as_str().to_string(),
                 total_matches: 0,
                 file_hits: Vec::new(),
             }).collect();
@@ -2817,11 +2817,11 @@ pub async fn cross_search_batch_files(
                 .map_err(|e| format!("Incomplete hunt: {}: {e}", target.path))?;
             let mut counts = vec![0i64; results.len()];
             let mut samples = vec![Vec::<i64>::new(); results.len()];
-            crate::intel::universal_ioc::visit_literal_matches(
+            crate::intel::universal_ioc::visit_hunt_matches(
                 &conn, &columns, &clean_indicators, |row_num, hits| {
                     for &i in hits {
                         counts[i] += 1;
-                        if samples[i].len() < 3 { samples[i].push(row_num); }
+                        if row_num > 0 && samples[i].len() < 3 { samples[i].push(row_num); }
                     }
                 }
             ).map_err(|e| format!("Incomplete hunt: {}: {e}", target.path))?;

@@ -218,45 +218,204 @@ pub fn auto_detect_ioc_type(indicator: &str) -> UniversalIocType {
 }
 
 pub struct CidrMatcher {
-    network_u32: u32,
-    mask_u32: u32,
+    network: IpAddr,
+    prefix: u8,
     original_str: String,
 }
 
 impl CidrMatcher {
     pub fn parse(cidr_str: &str) -> Option<Self> {
         let (ip_part, prefix_part) = cidr_str.split_once('/')?;
-        let ip: Ipv4Addr = ip_part.trim().parse().ok()?;
-        let prefix: u32 = prefix_part.trim().parse().ok()?;
-        if prefix > 32 {
-            return None;
-        }
-
-        let mask: u32 = if prefix == 0 {
-            0
-        } else {
-            !0u32 << (32 - prefix)
-        };
-
-        let ip_u32 = u32::from(ip);
-        Some(Self {
-            network_u32: ip_u32 & mask,
-            mask_u32: mask,
-            original_str: cidr_str.to_string(),
-        })
+        let network: IpAddr = ip_part.trim().parse().ok()?;
+        let prefix: u8 = prefix_part.trim().parse().ok()?;
+        if prefix > if network.is_ipv4() { 32 } else { 128 } { return None; }
+        Some(Self { network, prefix, original_str: cidr_str.to_string() })
     }
 
     pub fn contains_ip(&self, ip: Ipv4Addr) -> bool {
-        (u32::from(ip) & self.mask_u32) == self.network_u32
+        self.contains_addr(IpAddr::V4(ip))
+    }
+
+    pub fn contains_addr(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                (u32::from(a) & mask) == (u32::from(b) & mask)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
+                (u128::from(a) & mask) == (u128::from(b) & mask)
+            }
+            _ => false,
+        }
     }
 
     pub fn contains_str(&self, ip_str: &str) -> bool {
-        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-            self.contains_ip(ip)
-        } else {
-            false
+        ip_str.parse::<IpAddr>().is_ok_and(|ip| self.contains_addr(ip))
+    }
+}
+
+/// Parse complete address tokens, including bracketed IPv6 and IPv4:port.
+/// Never infer addresses from arbitrary hexadecimal substrings.
+fn addresses_in(value: &str) -> impl Iterator<Item = IpAddr> + '_ {
+    value.split(|c: char| !(c.is_ascii_hexdigit() || c == '.' || c == ':'))
+        .filter_map(|token| {
+            let token = token.trim_matches('.');
+            if let Ok(ip) = token.parse::<IpAddr>() { return Some(ip); }
+            if token.matches(':').count() == 1 {
+                let (addr, port) = token.split_once(':')?;
+                if !port.is_empty() && port.parse::<u16>().is_ok() {
+                    return addr.parse::<Ipv4Addr>().ok().map(IpAddr::V4);
+                }
+            }
+            None
+        })
+}
+
+fn domain_char(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'-' || b == b'_' }
+fn bounded_match(value: &str, start: usize, end: usize, kind: &UniversalIocType) -> bool {
+    let bytes = value.as_bytes();
+    let left = start.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+    let right = bytes.get(end).copied();
+    match kind {
+        UniversalIocType::Domain => {
+            !left.is_some_and(domain_char)
+                && !right.is_some_and(domain_char)
+                && !(right == Some(b'.') && bytes.get(end + 1).copied().is_some_and(domain_char))
+        }
+        UniversalIocType::Hash => !left.is_some_and(|b| b.is_ascii_hexdigit()) && !right.is_some_and(|b| b.is_ascii_hexdigit()),
+        UniversalIocType::Username | UniversalIocType::Hostname | UniversalIocType::Email => {
+            !left.is_some_and(|b| domain_char(b) || b == b'.' || b == b'@')
+                && !right.is_some_and(|b| domain_char(b) || b == b'.' || b == b'@')
+        }
+        _ => true,
+    }
+}
+
+/// Explicit prefixes override inference. Use literal: for punctuation-bearing
+/// search strings and case: for case-sensitive literal searches.
+pub fn hunt_indicator_type(input: &str) -> (UniversalIocType, &str, bool) {
+    if let Some((prefix, val)) = input.split_once(':') {
+        let kind = match prefix {
+            "literal" => Some(UniversalIocType::CustomString),
+            "case" => return (UniversalIocType::CustomString, val, true),
+            "ip" | "cidr" | "domain" | "url" | "user" | "username" | "hostname" |
+            "email" | "hash" | "regex" | "path" | "filename" => Some(UniversalIocType::from_str_loose(prefix)),
+            _ => None,
+        };
+        if let Some(kind) = kind { return (kind, val, false); }
+    }
+    (auto_detect_ioc_type(input), input, false)
+}
+
+pub struct HuntMatcher {
+    literal: Option<aho_corasick::AhoCorasick>,
+    literal_meta: Vec<(usize, UniversalIocType, bool, String)>,
+    ips: HashMap<IpAddr, Vec<usize>>,
+    cidrs: Vec<(usize, CidrMatcher)>,
+    regexes: Vec<(usize, Regex)>,
+    count: usize,
+}
+
+impl HuntMatcher {
+    pub fn compile(indicators: &[String]) -> Result<Self> {
+        let mut literal_meta = Vec::new();
+        let mut ips = HashMap::<IpAddr, Vec<usize>>::new();
+        let mut cidrs = Vec::new();
+        let mut regexes = Vec::new();
+        for (i, input) in indicators.iter().enumerate() {
+            let (kind, value, case_sensitive) = hunt_indicator_type(input.trim());
+            anyhow::ensure!(!value.is_empty(), "empty IOC: {input}");
+            match kind {
+                UniversalIocType::Ip => {
+                    let ip = value.parse::<IpAddr>().map_err(|e| anyhow::anyhow!("invalid IP {value}: {e}"))?;
+                    ips.entry(ip).or_default().push(i);
+                }
+                UniversalIocType::Cidr => cidrs.push((i, CidrMatcher::parse(value)
+                    .ok_or_else(|| anyhow::anyhow!("invalid CIDR: {value}"))?)),
+                UniversalIocType::Regex => regexes.push((i, Regex::new(value)
+                    .map_err(|e| anyhow::anyhow!("invalid regex {value}: {e}"))?)),
+                _ => literal_meta.push((i, kind, case_sensitive, value.to_string())),
+            }
+        }
+        let literal = if literal_meta.is_empty() { None } else {
+            Some(aho_corasick::AhoCorasickBuilder::new().ascii_case_insensitive(true)
+                .build(literal_meta.iter().map(|(_, _, _, s)| s.as_str()))?)
+        };
+        Ok(Self { literal, literal_meta, ips, cidrs, regexes, count: indicators.len() })
+    }
+
+    pub fn match_into(&self, value: &str, seen: &mut [bool]) {
+        if let Some(matcher) = &self.literal {
+            for m in matcher.find_overlapping_iter(value) {
+                let (i, kind, sensitive, needle) = &self.literal_meta[m.pattern().as_usize()];
+                if !seen[*i] && (!*sensitive || value.get(m.start()..m.end()) == Some(needle.as_str()))
+                    && bounded_match(value, m.start(), m.end(), kind) {
+                    seen[*i] = true;
+                }
+            }
+        }
+        if !self.ips.is_empty() || !self.cidrs.is_empty() {
+            for ip in addresses_in(value) {
+                if let Some(ids) = self.ips.get(&ip) {
+                    for &i in ids { seen[i] = true; }
+                }
+                for (i, cidr) in &self.cidrs {
+                    if cidr.contains_addr(ip) { seen[*i] = true; }
+                }
+            }
+        }
+        for (i, re) in &self.regexes {
+            if !seen[*i] && re.is_match(value) { seen[*i] = true; }
         }
     }
+
+    pub fn hits(&self, value: &str) -> Vec<usize> {
+        let mut seen = vec![false; self.count];
+        self.match_into(value, &mut seen);
+        seen.into_iter().enumerate().filter_map(|(i, yes)| yes.then_some(i)).collect()
+    }
+}
+
+/// Negative record IDs refer to _parse_failures.id, never ordinary rows.
+pub fn visit_hunt_matches(
+    conn: &Connection,
+    columns: &[db::ColumnMeta],
+    indicators: &[String],
+    mut on_match: impl FnMut(i64, &[usize]),
+) -> Result<()> {
+    if indicators.is_empty() { return Ok(()); }
+    let matcher = HuntMatcher::compile(indicators)?;
+    let names: Vec<String> = columns.iter().filter(|c| c.inferred_type != "blob")
+        .map(|c| format!("CAST({} AS TEXT)", db::quote_ident(&c.sql_name))).collect();
+    if !names.is_empty() {
+        let sql = format!("SELECT row_num, {} FROM rows ORDER BY row_num", names.join(", "));
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut seen = vec![false; indicators.len()];
+        while let Some(row) = rows.next()? {
+            seen.fill(false);
+            for idx in 0..names.len() {
+                if let Some(value) = row.get::<_, Option<String>>(idx + 1)? {
+                    matcher.match_into(&value, &mut seen);
+                }
+            }
+            let hits: Vec<usize> = seen.iter().enumerate().filter_map(|(i, &yes)| yes.then_some(i)).collect();
+            if !hits.is_empty() { on_match(row.get(0)?, &hits); }
+        }
+    }
+    let has_failures: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_parse_failures')", [], |r| r.get(0))?;
+    if has_failures {
+        let mut stmt = conn.prepare("SELECT id, COALESCE(raw_payload,'') FROM _parse_failures ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let value: String = row.get(1)?;
+            let hits = matcher.hits(&value);
+            if !hits.is_empty() { on_match(-id, &hits); }
+        }
+    }
+    Ok(())
 }
 
 /// Search every non-blob column, including raw evidence, in one pass.
@@ -341,9 +500,9 @@ impl CompiledUniversalIocs {
 
             match ioc_type.as_str() {
                 "cidr" => {
-                    if let Some(matcher) = CidrMatcher::parse(trimmed) {
-                        cidrs.push((matcher, id, is_exclusion));
-                    }
+                    let matcher = CidrMatcher::parse(trimmed)
+                        .ok_or_else(|| anyhow::anyhow!("invalid CIDR: {trimmed}"))?;
+                    cidrs.push((matcher, id, is_exclusion));
                 }
                 "regex" => {
                     let pat = if let Some(stripped) = trimmed.strip_prefix("regex:") {
@@ -351,9 +510,8 @@ impl CompiledUniversalIocs {
                     } else {
                         trimmed
                     };
-                    if let Ok(re) = Regex::new(pat) {
-                        regexes.push((re, id, ioc_type, is_exclusion));
-                    }
+                    let re = Regex::new(pat)?;
+                    regexes.push((re, id, ioc_type, is_exclusion));
                 }
                 "url" | "path" | "command_line" | "custom_string" => {
                     substrings.push((trimmed.to_ascii_lowercase(), id, ioc_type, is_exclusion));
@@ -363,7 +521,7 @@ impl CompiledUniversalIocs {
                         trimmed.to_ascii_lowercase(),
                         (id, ioc_type.clone(), is_exclusion),
                     );
-                    if ioc_type == "domain" || ioc_type == "filename" {
+                    if ioc_type != "ip" {
                         substrings.push((trimmed.to_ascii_lowercase(), id, ioc_type, is_exclusion));
                     }
                 }
@@ -390,9 +548,14 @@ impl CompiledUniversalIocs {
             results.push((*id, ioc_type.clone(), raw_val.to_string(), "exact".to_string(), *is_ex));
         }
 
-        if let Ok(ip) = trimmed_val.parse::<Ipv4Addr>() {
+        for ip in addresses_in(trimmed_val) {
+            for (needle, (id, kind, is_ex)) in &self.exact_tokens {
+                if kind == "ip" && needle.parse::<IpAddr>().ok() == Some(ip) {
+                    results.push((*id, kind.clone(), ip.to_string(), "ip_token".to_string(), *is_ex));
+                }
+            }
             for (cidr, id, is_ex) in &self.cidrs {
-                if cidr.contains_ip(ip) {
+                if cidr.contains_addr(ip) {
                     results.push((
                         *id,
                         "cidr".to_string(),
@@ -405,7 +568,8 @@ impl CompiledUniversalIocs {
         }
 
         for (needle, id, ioc_type, is_ex) in &self.substrings {
-            if val_lower.contains(needle) {
+            let kind = UniversalIocType::from_str_loose(ioc_type);
+            if val_lower.match_indices(needle).any(|(start, s)| bounded_match(raw_val, start, start + s.len(), &kind)) {
                 results.push((*id, ioc_type.clone(), needle.clone(), "substring".to_string(), *is_ex));
             }
         }

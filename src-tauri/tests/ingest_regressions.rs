@@ -293,3 +293,19 @@ fn literal_hunt_finds_embedded_values_and_does_not_treat_wildcards_as_sql() {
     }).unwrap();
     assert_eq!(hits, vec![(1, vec![0, 1]), (2, vec![0])]);
 }
+
+#[test]
+fn typed_hunt_searches_ip_cidr_domain_and_parse_failures() {
+    use log_parser_lib::intel::universal_ioc::{HuntMatcher, visit_hunt_matches};
+    let indicators = ["ip:203.0.113.42", "cidr:2001:db8::/32", "domain:contoso.com", "case:Needle", "regex:token[0-9]+"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let matcher = HuntMatcher::compile(&indicators).unwrap();
+    assert_eq!(matcher.hits("203.0.113.42:443 [2001:db8::1] sub.contoso.com Needle token123"), vec![0,1,2,3,4]);
+    assert!(matcher.hits("203.0.113.420 evilcontoso.com contoso.com.evil needle").is_empty());
+    let dir = temp_dir("malformed_ioc");
+    let path = dir.join("bad.jsonl");
+    std::fs::write(&path, "{\"ok\":true}\nBROKEN 203.0.113.42\n").unwrap();
+    let (conn, result) = import(&path);
+    let mut hits = Vec::new();
+    visit_hunt_matches(&conn, &result.columns, &indicators, |row, ids| hits.push((row, ids.to_vec()))).unwrap();
+    assert_eq!(hits, vec![(-1, vec![0])]);
+}

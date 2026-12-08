@@ -1490,10 +1490,10 @@ fn parse_web_access_line(line: &str, fields: &mut HashMap<String, String>) -> bo
     true
 }
 
-fn try_parse_leading_iso_or_split_timestamp(
-    line: &str,
+fn try_parse_leading_iso_or_split_timestamp<'a>(
+    line: &'a str,
     ctx: &LogStreamContext,
-) -> Option<(Option<String>, String, Option<i32>, &str)> {
+) -> Option<(Option<String>, String, Option<i32>, &'a str)> {
     // Matches `YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|[+-]HH:?MM)?` before splitting on whitespace,
     // preventing `HH:MM:SS` from leaking into hostname/user columns.
     let bytes = line.as_bytes();
