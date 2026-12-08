@@ -2114,6 +2114,10 @@ pub struct FolderScanSummary {
     pub total_files_found: usize,
     pub total_bytes: u64,
     pub files: Vec<DiscoveredEvidenceFile>,
+    pub regular_files_seen: usize,
+    pub unsupported_files: Vec<String>,
+    pub scan_errors: Vec<String>,
+    pub skipped_links: Vec<String>,
 }
 
 pub fn is_forensic_evidence_file(file_name: &str) -> bool {
@@ -2218,59 +2222,104 @@ pub fn is_forensic_evidence_file(file_name: &str) -> bool {
     false
 }
 
+#[derive(Default)]
+pub struct EvidenceInventory {
+    pub files: Vec<DiscoveredEvidenceFile>,
+    pub regular_files_seen: usize,
+    pub unsupported_files: Vec<String>,
+    pub scan_errors: Vec<String>,
+    pub skipped_links: Vec<String>,
+}
+
+/// Inventory first, classify second. Never follow links outside the evidence
+/// tree, and report every traversal failure or unsupported regular file.
+pub fn inventory_evidence(root: &Path, max_depth: usize) -> EvidenceInventory {
+    let mut inventory = EvidenceInventory::default();
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                inventory.scan_errors.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        for result in entries {
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(e) => {
+                    inventory.scan_errors.push(format!("{}: {e}", dir.display()));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    inventory.scan_errors.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            let is_link = metadata.file_type().is_symlink();
+            #[cfg(windows)]
+            let is_link = {
+                use std::os::windows::fs::MetadataExt;
+                is_link || metadata.file_attributes() & 0x400 != 0
+            };
+            if is_link {
+                inventory.skipped_links.push(path.to_string_lossy().into_owned());
+                continue;
+            }
+            if metadata.is_dir() {
+                if depth < max_depth {
+                    pending.push((path, depth + 1));
+                } else {
+                    inventory.scan_errors.push(format!("{}: recursion disabled or depth limit reached", path.display()));
+                }
+                continue;
+            }
+            if !metadata.is_file() {
+                inventory.unsupported_files.push(path.to_string_lossy().into_owned());
+                continue;
+            }
+            inventory.regular_files_seen += 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            let is_compressed = [".gz", ".xz", ".bz2", ".zip"].iter().any(|suffix| lower.ends_with(*suffix));
+            if let Err(e) = std::fs::File::open(&path) {
+                inventory.scan_errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+            if !is_compressed && !is_forensic_evidence_file(&name)
+                && !crate::universal_import::looks_like_text_file(&path)
+            {
+                inventory.unsupported_files.push(path.to_string_lossy().into_owned());
+                continue;
+            }
+            inventory.files.push(DiscoveredEvidenceFile {
+                path: path.to_string_lossy().into_owned(),
+                name,
+                extension: path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
+                size_bytes: metadata.len(),
+                is_compressed,
+            });
+        }
+    }
+    inventory.files.sort_by(|a, b| a.path.cmp(&b.path));
+    inventory.unsupported_files.sort();
+    inventory.scan_errors.sort();
+    inventory.skipped_links.sort();
+    inventory
+}
+
 pub fn scan_dir_recursive(
     dir: &Path,
     current_depth: usize,
     max_depth: usize,
     discovered: &mut Vec<DiscoveredEvidenceFile>,
 ) {
-    if current_depth > max_depth {
-        return;
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let name_lower = name.to_ascii_lowercase();
-                if name_lower.starts_with('.')
-                    || name_lower == "node_modules"
-                    || name_lower == "target"
-                    || name_lower == "$recycle.bin"
-                    || name_lower == "system volume information"
-                {
-                    continue;
-                }
-            }
-            scan_dir_recursive(&path, current_depth + 1, max_depth, discovered);
-        } else if path.is_file() {
-            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                if is_forensic_evidence_file(fname) {
-                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let lower_fname = fname.to_ascii_lowercase();
-                    let is_compressed = lower_fname.ends_with(".gz")
-                        || lower_fname.ends_with(".xz")
-                        || lower_fname.ends_with(".bz2")
-                        || lower_fname.ends_with(".zip");
-                    discovered.push(DiscoveredEvidenceFile {
-                        path: path.to_string_lossy().to_string(),
-                        name: fname.to_string(),
-                        extension: ext,
-                        size_bytes,
-                        is_compressed,
-                    });
-                }
-            }
-        }
+    if current_depth <= max_depth {
+        discovered.extend(inventory_evidence(dir, max_depth - current_depth).files);
     }
 }
 
@@ -2286,22 +2335,20 @@ pub async fn scan_evidence_directory(
         }
 
         let is_recursive = recursive.unwrap_or(true);
-        let max_depth = if is_recursive { 12 } else { 1 };
-        let mut discovered = Vec::new();
-
-        scan_dir_recursive(root, 0, max_depth, &mut discovered);
-
-        // Sort files deterministically by path
-        discovered.sort_by(|a, b| a.path.cmp(&b.path));
-
-        let total_bytes: u64 = discovered.iter().map(|f| f.size_bytes).sum();
-        let total_files_found = discovered.len();
+        let max_depth = if is_recursive { usize::MAX } else { 0 };
+        let inventory = inventory_evidence(root, max_depth);
+        let total_bytes: u64 = inventory.files.iter().map(|f| f.size_bytes).sum();
+        let total_files_found = inventory.files.len();
 
         Ok(FolderScanSummary {
             folder_path,
             total_files_found,
             total_bytes,
-            files: discovered,
+            files: inventory.files,
+            regular_files_seen: inventory.regular_files_seen,
+            unsupported_files: inventory.unsupported_files,
+            scan_errors: inventory.scan_errors,
+            skipped_links: inventory.skipped_links,
         })
     })
     .await

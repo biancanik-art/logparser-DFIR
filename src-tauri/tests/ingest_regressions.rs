@@ -247,3 +247,34 @@ fn file_target_auto_caches_and_extracts_unified_events_with_or_without_indicator
     );
     assert_eq!(indicator_events.len(), 2);
 }
+
+#[test]
+fn linux_folder_inventory_discovers_hidden_deep_and_extensionless_text() {
+    use log_parser_lib::commands::inventory_evidence;
+    let dir = temp_dir("linux_inventory");
+    let deep = (0..15).fold(dir.clone(), |p, i| p.join(format!("d{i}")));
+    let ssh = dir.join("root").join(".ssh");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(&ssh).unwrap();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"203.0.113.42 - - [04/Dec/2026:14:32:10 +0000] \"GET /test HTTP/1.1\" 200 1\n").unwrap();
+    let gz = enc.finish().unwrap();
+    std::fs::write(deep.join("access_log.1.gz"), &gz).unwrap();
+    std::fs::write(dir.join("access_log.2.gz"), &gz).unwrap();
+    std::fs::write(ssh.join("authorized_keys"), "ssh-ed25519 TESTKEY examiner\n").unwrap();
+    std::fs::write(dir.join("custom.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+    std::fs::write(dir.join("unknown.bin"), [0u8, 1, 2, 3]).unwrap();
+    let inventory = inventory_evidence(&dir, usize::MAX);
+    assert_eq!(inventory.regular_files_seen, 5);
+    assert_eq!(inventory.files.len(), 4);
+    assert_eq!(inventory.unsupported_files.len(), 1);
+    assert!(inventory.scan_errors.is_empty());
+    assert_eq!(inventory.files.iter().filter(|f| f.is_compressed).count(), 2);
+    for f in &inventory.files {
+        let (conn, result) = import(Path::new(&f.path));
+        assert!(result.row_count > 0, "{}", f.path);
+        if f.is_compressed {
+            assert_eq!(fts_hits(&conn, "\"203.0.113.42\""), 1);
+        }
+    }
+}

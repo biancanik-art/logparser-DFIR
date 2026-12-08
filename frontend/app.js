@@ -5718,7 +5718,7 @@
           filters: [
             {
               name: "All Supported Forensic Logs",
-              extensions: ["json", "jsonl", "ndjson", "gz", "csv", "tsv", "tab", "evtx", "log", "syslog", "txt", "xml", "xlsx", "xls", "xlsb", "ods"]
+              extensions: ["json", "jsonl", "ndjson", "gz", "xz", "bz2", "zip", "csv", "tsv", "tab", "evtx", "log", "syslog", "txt", "xml", "xlsx", "xls", "xlsm", "xlsb", "ods"]
             },
             { name: "JSON & JSONL", extensions: ["json", "jsonl", "ndjson", "gz"] },
             { name: "Windows Event Logs (EVTX)", extensions: ["evtx"] },
@@ -5833,9 +5833,22 @@
 
       hideProgress();
 
+      // Keep coverage details visible even when there are no supported files.
+      const unsupported = scanResult?.unsupportedFiles || [];
+      const errors = scanResult?.scanErrors || [];
+      const links = scanResult?.skippedLinks || [];
+      const coverage = [
+        `Regular files seen: ${scanResult?.regularFilesSeen ?? scanResult?.files?.length ?? 0}`,
+        `Unsupported: ${unsupported.length}; scan errors: ${errors.length}; skipped links: ${links.length}`,
+        ...unsupported.slice(0, 5).map(p => `Unsupported: ${p}`),
+        ...errors.slice(0, 5).map(p => `Error: ${p}`),
+        ...links.slice(0, 5).map(p => `Link: ${p}`),
+      ].join("\n");
+      console.info("Evidence directory inventory", scanResult);
+
       if (!scanResult || !scanResult.files || scanResult.files.length === 0) {
         alert(
-          `No supported forensic evidence files found in:\n${folderPath}\n\nSupported formats include:\n- .jsonl.gz, .json.gz, .log.gz, .gz\n- .json, .jsonl, .ndjson\n- .evtx (Windows Event Logs)\n- .csv, .tsv, .tab\n- .log, .syslog, .txt, .xml\n- .xlsx, .xls`
+          `No supported forensic evidence files found in:\n${folderPath}\n\n${coverage}\n\nSupported formats include:\n- .jsonl.gz, .json.gz, .log.gz, .gz\n- .json, .jsonl, .ndjson\n- .evtx (Windows Event Logs)\n- .csv, .tsv, .tab\n- .log, .syslog, .txt, .xml\n- .xlsx, .xls`
         );
         return;
       }
@@ -5844,7 +5857,7 @@
       const totalMb = (scanResult.totalBytes / (1024 * 1024)).toFixed(1);
 
       const proceed = await requestConfirmation(
-        `Discovered ${totalFound} forensic log files (${totalMb} MB) in:\n${folderPath}\n\nDo you want to ingest and index all files in the evidence workspace?`
+        `Discovered ${totalFound} supported evidence files (${totalMb} MB) in:\n${folderPath}\n\n${coverage}\n\nIngest and index the supported files?`
       );
       if (!proceed) return;
 

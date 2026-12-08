@@ -456,7 +456,8 @@ pub fn prepare_timeline_session_core(
 
                     let time_status = if epoch.is_some() { 0 } else { 1 };
                     let sheet_str = target.sheet.clone().unwrap_or_default();
-                    let stable_id = format!("{}:{}:{}", file_name, sheet_str, ev.row_num);
+                    let stable_id = serde_json::to_string(&(&target.path, &sheet_str, ev.row_num))
+                        .map_err(|e| format!("Event identity serialization error: {e}"))?;
                     let tags_str = ev.mitre_tags.join(", ");
                     let raw_fields_json = serde_json::to_string(&ev.raw_fields).unwrap_or_default();
 
@@ -489,7 +490,7 @@ pub fn prepare_timeline_session_core(
 
         successful_sources += 1;
         total_matches += source_match_count;
-        per_source_counts.insert(file_name.clone(), source_match_count);
+        per_source_counts.insert(target.path.clone(), source_match_count);
 
         let progress = TimelineBuildProgress {
             session_id: session_id.to_string(),

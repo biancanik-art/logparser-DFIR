@@ -199,6 +199,19 @@ fn is_known_text_log_name(lower_name: &str) -> bool {
         || lower_name.contains(".log-")
 }
 
+/// Bounded probe for arbitrary textual triage artifacts. Do not treat unknown
+/// binary files as syslog. Non-UTF8 legacy text remains eligible.
+pub fn looks_like_text_file(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false; };
+    let mut sample = Vec::new();
+    if file.take(8192).read_to_end(&mut sample).is_err() {
+        return false;
+    }
+    if sample.contains(&0) { return false; }
+    let controls = sample.iter().filter(|&&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t' | 0x0c | 0x1b)).count();
+    controls.saturating_mul(20) <= sample.len()
+}
+
 pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
     let (compression, inner_name) = compression_and_inner_name(path);
 
@@ -246,9 +259,10 @@ pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
         // Plain-text logs. Many cloud/app exports are JSON-lines saved as `.log`/`.txt`, so
         // sniff the first record. Also covers rotated logs (`auth.log.1`) and extensionless
         // syslog files (`messages`, `syslog`) that the folder scanner picks up.
-        Some("log" | "syslog" | "txt") | None => Ok(sniff_text_log_format(path)),
-        Some(e) if e.chars().all(|c| c.is_ascii_digit()) => Ok(sniff_text_log_format(path)),
-        Some(e) => bail!("unsupported file extension .{e}"),
+        Some("log" | "syslog" | "txt") => Ok(sniff_text_log_format(path)),
+        _ if looks_like_text_file(path) => Ok(sniff_text_log_format(path)),
+        Some(e) => bail!("unsupported or non-text file extension .{e}"),
+        None => bail!("unsupported extensionless binary or unreadable file"),
     }
 }
 
