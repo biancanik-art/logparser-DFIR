@@ -2458,7 +2458,7 @@ test("Targeted Hunt options and Threat Enrichment platform/host filters work", a
   assert.ok(hostFilter.innerHTML.includes("linux-web-01"));
 
   const statusText = app.document.getElementById("hunting-findings-title").textContent;
-  assert.ok(statusText.includes("42 benign noise rows hidden"));
+  assert.ok(statusText.includes("42 rows excluded by explicitly selected date-only filters"));
 
   // Threat Enrichment chain filters
   app.debug.renderScanSummaryForTest({
