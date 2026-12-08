@@ -4,7 +4,7 @@
 //! total ordering, keyset/page streaming, remote pagination, and bounded exports
 //! without silent SQL caps or frontend memory exhaustion.
 
-use crate::commands::FileTarget;
+use crate::commands::{BatchFileHit, BatchIndicatorResult, FileTarget};
 use crate::db::{self, ColumnMeta};
 use crate::intel::analyst::{self, CorrelatedTimelineEvent};
 use crate::intel::time;
@@ -112,6 +112,8 @@ pub struct TimelineBuildResult {
     pub coverage_status: String, // "complete" or "partial"
     pub build_duration_ms: u64,
     pub snapshot_id: String,
+    pub indicator_results: Vec<BatchIndicatorResult>,
+    pub undated_matches: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +169,7 @@ fn init_session_db(conn: &Connection) -> Result<()> {
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
 
+         CREATE TABLE IF NOT EXISTS session_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS timeline_events (
              stable_event_id TEXT PRIMARY KEY,
              source_path TEXT NOT NULL,
@@ -203,22 +206,48 @@ fn find_candidate_rows_complete(
     conn: &Connection,
     columns: &[ColumnMeta],
     keywords: &[String],
-) -> Result<Vec<i64>> {
+) -> Result<Vec<(i64, Vec<usize>)>> {
     if keywords.is_empty() {
-        // Full evidence timeline: every imported row is eligible
         let mut stmt = conn.prepare("SELECT row_num FROM rows ORDER BY row_num ASC")?;
-        let rows: Vec<i64> = stmt
-            .query_map([], |r| r.get(0))?
+        let mut rows = stmt.query_map([], |r| Ok((r.get(0)?, Vec::new())))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if table_exists(conn, "_parse_failures")? {
+            let mut stmt = conn.prepare("SELECT id FROM _parse_failures ORDER BY id")?;
+            for row in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+                rows.push((-row?, Vec::new()));
+            }
+        }
         return Ok(rows);
     }
-
-    let clean: Vec<String> = keywords.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     let mut rows = Vec::new();
-    crate::intel::universal_ioc::visit_literal_matches(conn, columns, &clean, |row, _| {
-        rows.push(row);
+    crate::intel::universal_ioc::visit_hunt_matches(conn, columns, keywords, |row, hits| {
+        rows.push((row, hits.to_vec()));
     })?;
     Ok(rows)
+}
+
+fn failure_event(conn: &Connection, id: i64, target: &FileTarget, file_name: &str) -> Result<CorrelatedTimelineEvent> {
+    let (record_num, payload, error): (i64, String, String) = conn.query_row(
+        "SELECT record_num, COALESCE(raw_payload,''), error_message FROM _parse_failures WHERE id=?1",
+        [-id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let raw_fields = HashMap::from([
+        ("raw_evidence".into(), payload.clone()),
+        ("parse_error".into(), error),
+        ("source_record_num".into(), record_num.to_string()),
+        ("stamp_status".into(), "unresolved_parse_failure".into()),
+    ]);
+    Ok(CorrelatedTimelineEvent {
+        file_name: file_name.into(), path: target.path.clone(), row_num: id,
+        epoch_ms: None, utc_text: None, user: None, host: None,
+        action: Some("Retained parse failure".into()), details: Some(payload),
+        mitre_tags: Vec::new(), raw_fields, platform: None,
+        log_source: Some("parse_failure".into()),
+    })
+}
+
+fn session_coverage(conn: &Connection) -> String {
+    conn.query_row("SELECT value FROM session_metadata WHERE key='coverage_status'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "unknown".into())
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -269,6 +298,14 @@ pub fn prepare_timeline_session_core(
         .filter(|i| !i.is_empty())
         .collect();
 
+    crate::intel::universal_ioc::HuntMatcher::compile(&clean_indicators)
+        .map_err(|e| format!("Invalid hunt indicators: {e}"))?;
+    let mut indicator_results: Vec<BatchIndicatorResult> = clean_indicators.iter().map(|indicator| BatchIndicatorResult {
+        indicator: indicator.clone(),
+        indicator_type: crate::intel::universal_ioc::hunt_indicator_type(indicator).0.as_str().to_string(),
+        total_matches: 0, file_hits: Vec::new(),
+    }).collect();
+    let mut undated_matches = 0usize;
     for (src_idx, target) in spec.targets.iter().enumerate() {
         if is_session_cancelled(session_id) {
             let _ = session_conn.close();
@@ -281,7 +318,7 @@ pub fn prepare_timeline_session_core(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| target.path.clone());
 
-        let (_sheet_name, db_path) = match target.ensure_cached_db() {
+        let (sheet_name, db_path) = match target.ensure_cached_db() {
             Ok(pair) => pair,
             Err(e) => {
                 source_errors.push(SourceCoverageError {
@@ -331,8 +368,8 @@ pub fn prepare_timeline_session_core(
             let _ = time::normalize_timestamp_column_with_options(
                 &mut source_conn,
                 &columns,
-                Some("UTC"),
-                Some("month_first"),
+                None,
+                None,
             );
         }
 
@@ -351,6 +388,20 @@ pub fn prepare_timeline_session_core(
         rows_examined += candidate_rows.len();
 
         let mut source_match_count = 0;
+        let mut source_counts = vec![0i64; indicator_results.len()];
+        let mut source_samples = vec![Vec::<i64>::new(); indicator_results.len()];
+        let mut extraction_incomplete = false;
+        // A retained parse failure is searchable, but cannot certify full parsing.
+        if table_exists(&source_conn, "_parse_failures").unwrap_or(false) {
+            let failures: i64 = source_conn.query_row("SELECT COUNT(*) FROM _parse_failures", [], |r| r.get(0))
+                .map_err(|e| format!("Cannot inspect parse coverage for {}: {e}", target.path))?;
+            if failures > 0 {
+                source_errors.push(SourceCoverageError {
+                    source_path: target.path.clone(), sheet: Some(sheet_name.clone()),
+                    error_message: format!("{failures} retained parse/read failures; raw payloads searched when available"),
+                });
+            }
+        }
         let chunk_size = 5000;
 
         for chunk in candidate_rows.chunks(chunk_size) {
@@ -360,13 +411,16 @@ pub fn prepare_timeline_session_core(
                 return Err("Timeline query build was cancelled by examiner.".to_string());
             }
 
-            let events = analyst::extract_correlated_events_for_rows(
-                &source_conn,
-                &columns,
-                chunk,
-                &file_name,
-                &target.path,
+            let positive: Vec<i64> = chunk.iter().filter_map(|(id, _)| (*id > 0).then_some(*id)).collect();
+            let hit_map: HashMap<i64, &[usize]> = chunk.iter().map(|(id, hits)| (*id, hits.as_slice())).collect();
+            let mut events = analyst::extract_correlated_events_for_rows(
+                &source_conn, &columns, &positive, &file_name, &target.path,
             );
+            if events.len() != positive.len() { extraction_incomplete = true; }
+            for (id, _) in chunk.iter().filter(|(id, _)| *id < 0) {
+                events.push(failure_event(&source_conn, *id, target, &file_name)
+                    .map_err(|e| format!("Read retained failure {}:{}: {e}", target.path, id))?);
+            }
 
             // Insert events into session database in a single transaction
             let tx = session_conn
@@ -384,7 +438,11 @@ pub fn prepare_timeline_session_core(
                     )
                     .map_err(|e| format!("Prepare insert error: {e}"))?;
 
-                for ev in events {
+                for mut ev in events {
+                    if ev.raw_fields.get("stamp_status").is_some_and(|s| s.starts_with("unresolved") || s == "continuation_undated") {
+                        ev.epoch_ms = None;
+                        ev.utc_text = None;
+                    }
                     let epoch = ev.epoch_ms;
                     // If time bounds are requested, evaluate here
                     if let Some(from_ep) = spec.from_epoch {
@@ -406,9 +464,18 @@ pub fn prepare_timeline_session_core(
                         }
                     }
 
+                    if epoch.is_none() && !spec.include_undated { continue; }
+                    if epoch.is_none() { undated_matches += 1; }
                     let time_status = if epoch.is_some() { 0 } else { 1 };
-                    let sheet_str = target.sheet.clone().unwrap_or_default();
-                    let stable_id = serde_json::to_string(&(&target.path, &sheet_str, ev.row_num))
+                    if let Some(hits) = hit_map.get(&ev.row_num) {
+                        let matched: Vec<&str> = hits.iter().map(|&i| clean_indicators[i].as_str()).collect();
+                        ev.raw_fields.insert("matched_iocs".into(), serde_json::to_string(&matched).unwrap_or_default());
+                        for &i in *hits {
+                            source_counts[i] += 1;
+                            if ev.row_num > 0 && source_samples[i].len() < 3 { source_samples[i].push(ev.row_num); }
+                        }
+                    }
+                    let stable_id = serde_json::to_string(&(&target.path, &sheet_name, ev.row_num))
                         .map_err(|e| format!("Event identity serialization error: {e}"))?;
                     let tags_str = ev.mitre_tags.join(", ");
                     let raw_fields_json = serde_json::to_string(&ev.raw_fields).unwrap_or_default();
@@ -418,7 +485,7 @@ pub fn prepare_timeline_session_core(
                             stable_id,
                             ev.path,
                             ev.file_name,
-                            target.sheet,
+                            sheet_name,
                             ev.row_num,
                             ev.epoch_ms,
                             time_status,
@@ -440,6 +507,21 @@ pub fn prepare_timeline_session_core(
                 .map_err(|e| format!("Commit session transaction error: {e}"))?;
         }
 
+        if extraction_incomplete {
+            source_errors.push(SourceCoverageError {
+                source_path: target.path.clone(), sheet: Some(sheet_name.clone()),
+                error_message: "Some selected source records could not be reconstructed as timeline events".into(),
+            });
+        }
+        for (i, result) in indicator_results.iter_mut().enumerate() {
+            if source_counts[i] > 0 {
+                result.total_matches += source_counts[i];
+                result.file_hits.push(BatchFileHit {
+                    file_name: file_name.clone(), path: target.path.clone(), sheet: sheet_name.clone(),
+                    match_count: source_counts[i], sample_row_nums: std::mem::take(&mut source_samples[i]),
+                });
+            }
+        }
         successful_sources += 1;
         total_matches += source_match_count;
         per_source_counts.insert(target.path.clone(), source_match_count);
@@ -466,6 +548,14 @@ pub fn prepare_timeline_session_core(
         "partial".to_string()
     };
 
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('coverage_status', ?1)", [&coverage_status])
+        .map_err(|e| format!("Persist coverage status: {e}"))?;
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('source_errors', ?1)",
+        [serde_json::to_string(&source_errors).map_err(|e| e.to_string())?])
+        .map_err(|e| format!("Persist source errors: {e}"))?;
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('source_counts', ?1)",
+        [serde_json::to_string(&per_source_counts).map_err(|e| e.to_string())?])
+        .map_err(|e| format!("Persist source counts: {e}"))?;
     let snapshot_id = format!(
         "snap_{:x}",
         SystemTime::now()
@@ -484,6 +574,8 @@ pub fn prepare_timeline_session_core(
         coverage_status,
         build_duration_ms: start_time.elapsed().as_millis() as u64,
         snapshot_id,
+        indicator_results,
+        undated_matches,
     })
 }
 
@@ -576,7 +668,7 @@ fn build_session_query_clauses(
         }
     };
 
-    (where_clause, params, order_clause)
+    (where_clause, params, format!("{order_clause}, source_path ASC, stable_event_id ASC"))
 }
 
 /// Executes a keyset/paged query against an active timeline session database.
@@ -691,9 +783,7 @@ pub fn query_session_page(
 
     let mut events = Vec::new();
     for ev in event_rows {
-        if let Ok(e) = ev {
-            events.push(e);
-        }
+        events.push(ev.map_err(|e| format!("Read timeline event: {e}"))?);
     }
 
     let has_more = offset + events.len() < total_count;
@@ -783,7 +873,7 @@ pub async fn query_unified_timeline_page(
             total_count,
             events,
             has_more,
-            coverage_status: "complete".to_string(),
+            coverage_status: session_coverage(&Connection::open(&session_db_path).map_err(|e| e.to_string())?),
         })
     })
     .await
@@ -1086,13 +1176,19 @@ pub async fn export_unified_timeline_session_xlsx(
             .set_name("MANIFEST")
             .map_err(|e| format!("Set manifest sheet error: {e}"))?;
 
+        let coverage = session_coverage(&conn);
+        let source_errors: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_errors'", [], |r| r.get(0))
+            .unwrap_or_else(|_| "[]".into());
+        let source_counts: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_counts'", [], |r| r.get(0))
+            .unwrap_or_else(|_| "{}".into());
         let manifest_meta = [
             ("Export Type", "logparser-DFIR Complete Master Timeline"),
             ("Application Version", env!("CARGO_PKG_VERSION")),
             ("Expected Matching Events", &expected_count.to_string()),
             ("Total Exported Events", &total_exported.to_string()),
             ("Sheets Created", &current_sheet_num.to_string()),
-            ("Forensic Coverage Status", "100% COMPLETE — Zero rows omitted"),
+            ("Forensic Coverage Status", coverage.as_str()),
+            ("Source Coverage Note", "Export count applies to the session, not proof that every original artifact was parsed."),
         ];
 
         manifest_sheet
@@ -1124,6 +1220,27 @@ pub async fn export_unified_timeline_session_xlsx(
                 .map_err(|e| format!("Write manifest: {e}"))?;
         }
 
+        // Full per-source coverage is written as separate rows rather than a
+        // single potentially truncated Excel cell.
+        let coverage_sheet = workbook.add_worksheet();
+        coverage_sheet.set_name("SOURCE COVERAGE").map_err(|e| e.to_string())?;
+        coverage_sheet.write_string(0, 0, "Source Path").map_err(|e| e.to_string())?;
+        coverage_sheet.write_string(0, 1, "Matching Events").map_err(|e| e.to_string())?;
+        coverage_sheet.write_string(0, 2, "Coverage / Error").map_err(|e| e.to_string())?;
+        let counts: HashMap<String, usize> = serde_json::from_str(&source_counts).unwrap_or_default();
+        let errors: Vec<SourceCoverageError> = serde_json::from_str(&source_errors).unwrap_or_default();
+        let mut r = 1u32;
+        for (path, count) in counts {
+            coverage_sheet.write_string(r, 0, &path).map_err(|e| e.to_string())?;
+            coverage_sheet.write_number(r, 1, count as f64).map_err(|e| e.to_string())?;
+            coverage_sheet.write_string(r, 2, "Indexed source; see any errors below").map_err(|e| e.to_string())?;
+            r += 1;
+        }
+        for err in errors {
+            coverage_sheet.write_string(r, 0, &err.source_path).map_err(|e| e.to_string())?;
+            coverage_sheet.write_string(r, 2, &err.error_message).map_err(|e| e.to_string())?;
+            r += 1;
+        }
         // Save atomically
         workbook
             .save(&temp_path)
