@@ -266,12 +266,13 @@ fn linux_folder_inventory_discovers_hidden_deep_and_extensionless_text() {
     std::fs::write(dir.join("unknown.bin"), [0u8, 1, 2, 3]).unwrap();
     let inventory = inventory_evidence(&dir, usize::MAX);
     assert_eq!(inventory.regular_files_seen, 5);
-    assert_eq!(inventory.files.len(), 4);
-    assert_eq!(inventory.unsupported_files.len(), 1);
+    assert_eq!(inventory.files.len(), 5);
+    assert_eq!(inventory.unsupported_files.len(), 0);
     assert!(inventory.scan_errors.is_empty());
     assert_eq!(inventory.files.iter().filter(|f| f.is_compressed).count(), 2);
     for f in &inventory.files {
         let (conn, result) = import(Path::new(&f.path));
+        if f.detected_format == "BinaryStrings" { continue; }
         assert!(result.row_count > 0, "{}", f.path);
         if f.is_compressed {
             assert_eq!(fts_hits(&conn, "\"203.0.113.42\""), 1);
@@ -308,4 +309,59 @@ fn typed_hunt_searches_ip_cidr_domain_and_parse_failures() {
     let mut hits = Vec::new();
     visit_hunt_matches(&conn, &result.columns, &indicators, |row, ids| hits.push((row, ids.to_vec()))).unwrap();
     assert_eq!(hits, vec![(-1, vec![0])]);
+}
+
+#[test]
+fn archive_members_and_binary_offsets_are_preserved() {
+    let dir = temp_dir("archive_member");
+    let zip_path = dir.join("collection.zip");
+    let mut archive = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    archive.start_file("host1/var/log/access.log", opts).unwrap();
+    archive.write_all(b"203.0.113.42 - - [04/Dec/2026:14:32:10 +0000] \"GET /test HTTP/1.1\" 200 1\n").unwrap();
+    archive.start_file("host2/root/.bash_history", opts).unwrap();
+    archive.write_all(b"#1796077670\necho contoso.com\n").unwrap();
+    archive.finish().unwrap();
+    let (conn, result) = import(&zip_path);
+    assert_eq!(result.row_count, 2);
+    let count: i64 = conn.query_row("SELECT COUNT(DISTINCT archive_member) FROM rows", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 2);
+    let path = dir.join("binary.dat");
+    let mut bytes = vec![0, 1, 2, 0];
+    bytes.extend(b"contoso.com");
+    bytes.push(0);
+    for unit in "UTF16_TEST".encode_utf16() { bytes.extend(unit.to_le_bytes()); }
+    bytes.extend([0,0]);
+    std::fs::write(&path, bytes).unwrap();
+    let (conn, _) = import(&path);
+    let ascii: i64 = conn.query_row("SELECT COUNT(*) FROM rows WHERE raw_evidence='contoso.com' AND byte_offset='4'", [], |r| r.get(0)).unwrap();
+    assert_eq!(ascii, 1);
+    let utf16: i64 = conn.query_row("SELECT COUNT(*) FROM rows WHERE raw_evidence='UTF16_TEST' AND string_encoding='UTF-16LE'", [], |r| r.get(0)).unwrap();
+    assert!(utf16 > 0);
+}
+
+#[test]
+fn gzip_signature_without_extension_and_targz_members() {
+    let dir = temp_dir("signature_tar");
+    let path = dir.join("compressed");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"IOC contoso.com\n").unwrap();
+    std::fs::write(&path, enc.finish().unwrap()).unwrap();
+    assert_eq!(detect_format(&path).unwrap(), UniversalFormat::CompressedSyslog);
+    let (_, result) = import(&path);
+    assert_eq!(result.row_count, 1);
+    let path = dir.join("collection.tar.gz");
+    let enc = GzEncoder::new(std::fs::File::create(&path).unwrap(), Compression::default());
+    let mut tar = tar::Builder::new(enc);
+    let payload = b"IOC contoso.com\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o600);
+    header.set_size(payload.len() as u64);
+    header.set_cksum();
+    tar.append_data(&mut header, "var/log/messages", &payload[..]).unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    let (conn, result) = import(&path);
+    assert_eq!(result.row_count, 1);
+    let member: String = conn.query_row("SELECT archive_member FROM rows LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert!(member.ends_with("var/log/messages"));
 }

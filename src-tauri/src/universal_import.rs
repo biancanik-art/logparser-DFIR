@@ -40,6 +40,7 @@ pub enum UniversalFormat {
     CompressedSyslog,
     Xml,
     Excel,
+    BinaryStrings,
 }
 
 pub struct UniversalImportResult {
@@ -65,8 +66,29 @@ pub fn compression_and_inner_name(path: &Path) -> (CompressionKind, String) {
     } else if let Some(stem) = file_name.strip_suffix(".zip") {
         (CompressionKind::Zip, stem.to_string())
     } else {
-        (CompressionKind::None, file_name)
+        // Office spreadsheets are ZIP containers, but have their own parser.
+        if [".xlsx", ".xlsm", ".xlsb", ".ods"].iter().any(|e| file_name.ends_with(*e)) {
+            return (CompressionKind::None, file_name);
+        }
+        let mut bytes = [0u8; 8];
+        let count = File::open(path).and_then(|mut file| file.read(&mut bytes)).unwrap_or(0);
+        let b = &bytes[..count];
+        let kind = if b.starts_with(&[0x1f, 0x8b]) { CompressionKind::Gzip }
+            else if b.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) { CompressionKind::Xz }
+            else if b.starts_with(b"BZh") { CompressionKind::Bzip2 }
+            else if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") || b.starts_with(b"PK\x07\x08") { CompressionKind::Zip }
+            else { CompressionKind::None };
+        (kind, file_name)
     }
+}
+
+fn is_tar_container(path: &Path) -> bool {
+    let (kind, inner) = compression_and_inner_name(path);
+    if kind == CompressionKind::Zip { return false; }
+    if inner.ends_with(".tar") || inner.ends_with(".tgz") || inner.ends_with(".tbz2") || inner.ends_with(".txz") { return true; }
+    let Ok(mut r) = open_path_decompressed_reader(path) else { return false; };
+    let mut header = [0u8; 512];
+    r.read_exact(&mut header).is_ok() && &header[257..262] == b"ustar"
 }
 
 struct ZipStreamingReader {
@@ -207,6 +229,10 @@ pub fn looks_like_text_file(path: &Path) -> bool {
     if file.take(8192).read_to_end(&mut sample).is_err() {
         return false;
     }
+    looks_like_text_sample(&sample)
+}
+
+fn looks_like_text_sample(sample: &[u8]) -> bool {
     if sample.contains(&0) { return false; }
     let controls = sample.iter().filter(|&&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t' | 0x0c | 0x1b)).count();
     controls.saturating_mul(20) <= sample.len()
@@ -215,6 +241,9 @@ pub fn looks_like_text_file(path: &Path) -> bool {
 pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
     let (compression, inner_name) = compression_and_inner_name(path);
 
+    if compression == CompressionKind::Zip || is_tar_container(path) {
+        return Ok(UniversalFormat::CompressedSyslog);
+    }
     if compression != CompressionKind::None {
         if inner_name.ends_with(".json") {
             return Ok(UniversalFormat::CompressedJson);
@@ -229,10 +258,11 @@ pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
             return Ok(UniversalFormat::CompressedTsv);
         }
         // `.jsonl.gz`, `.log.xz`, `messages-20261201.xz`, `audit.log.2.bz2`, triage `.zip`, ...
-        let looks_json = open_path_decompressed_reader(path)
-            .ok()
-            .map(|r| first_line_looks_like_json(BufReader::new(r)))
-            .unwrap_or(false);
+        let mut reader = BufReader::new(open_path_decompressed_reader(path)?);
+        if !looks_like_text_sample(reader.fill_buf()?) {
+            return Ok(UniversalFormat::BinaryStrings);
+        }
+        let looks_json = first_line_looks_like_json(reader);
         return Ok(if looks_json {
             UniversalFormat::CompressedJsonLines
         } else {
@@ -241,7 +271,7 @@ pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
     }
 
     if is_known_text_log_name(&inner_name) {
-        return Ok(sniff_text_log_format(path));
+        return Ok(if looks_like_text_file(path) { sniff_text_log_format(path) } else { UniversalFormat::BinaryStrings });
     }
 
     let ext = path
@@ -259,10 +289,9 @@ pub fn detect_format(path: &Path) -> Result<UniversalFormat> {
         // Plain-text logs. Many cloud/app exports are JSON-lines saved as `.log`/`.txt`, so
         // sniff the first record. Also covers rotated logs (`auth.log.1`) and extensionless
         // syslog files (`messages`, `syslog`) that the folder scanner picks up.
-        Some("log" | "syslog" | "txt") => Ok(sniff_text_log_format(path)),
+        Some("log" | "syslog" | "txt") if looks_like_text_file(path) => Ok(sniff_text_log_format(path)),
         _ if looks_like_text_file(path) => Ok(sniff_text_log_format(path)),
-        Some(e) => bail!("unsupported or non-text file extension .{e}"),
-        None => bail!("unsupported extensionless binary or unreadable file"),
+        _ => Ok(UniversalFormat::BinaryStrings),
     }
 }
 
@@ -568,6 +597,11 @@ pub fn import_stream_into_db(
         ("stamp_status", "Timestamp Status"),
         ("year_hint", "Filename Year Hint"),
         ("previous_stamp_hint", "Previous Timestamp Hint"),
+        ("archive_member", "Archive Member"),
+        ("source_record_num", "Original Record Number"),
+        ("byte_offset", "Decoded Stream Byte Offset"),
+        ("artifact_kind", "Artifact Kind"),
+        ("string_encoding", "String Encoding"),
     ];
 
     let mut all_headers = Vec::new();
@@ -858,7 +892,8 @@ fn insert_batch(
                         "norm_log_source" => values.push(Some(norm_log_source.clone())),
                         "norm_noise" => values.push(norm_noise.clone()),
                         "raw_evidence" => values.push(Some(raw_str.clone())),
-                        "original_stamp" | "stamp_status" | "year_hint" | "previous_stamp_hint" => values.push(fields.get(name).cloned()),
+                        "original_stamp" | "stamp_status" | "year_hint" | "previous_stamp_hint" |
+                        "archive_member" | "source_record_num" | "byte_offset" | "artifact_kind" | "string_encoding" => values.push(fields.get(name).cloned()),
                         _ => values.push(None),
                     },
                     ColumnSource::Field(key) => values.push(fields.get(key).cloned()),
@@ -888,6 +923,8 @@ struct LineRecordStream<R: Read> {
     ctx: LogStreamContext,
     line_buf: Vec<u8>,
     finished: bool,
+    physical_line: u64,
+    stream_offset: u64,
 }
 
 impl<R: Read> LineRecordStream<R> {
@@ -900,6 +937,8 @@ impl<R: Read> LineRecordStream<R> {
             ctx: LogStreamContext::for_path(source_path),
             line_buf: Vec::new(),
             finished: false,
+            physical_line: 0,
+            stream_offset: 0,
         }
     }
 }
@@ -914,18 +953,24 @@ impl<R: Read> RecordStream for LineRecordStream<R> {
             self.line_buf.clear();
             match self.reader.read_until(b'\n', &mut self.line_buf) {
                 Ok(0) => return None,
-                Ok(_) => {}
+                Ok(n) => {
+                    self.physical_line += 1;
+                    self.stream_offset += n as u64;
+                }
                 // A corrupt/truncated compressed member or disk error: report once and stop rather
                 // than spinning on the same error forever.
                 Err(e) => {
-                    self.line_buf.clear();
+                    let payload = String::from_utf8_lossy(&self.line_buf).into_owned();
                     self.finished = true;
-                    return Some(Err((format!("I/O read error (stream truncated): {e}"), String::new())));
+                    return Some(Err((format!("I/O read error after line {} (stream truncated): {e}", self.physical_line), payload)));
                 }
             }
             // Lossy decode: Windows-1252 / Latin-1 bytes in logs must not drop the record.
             let decoded = String::from_utf8_lossy(&self.line_buf);
-            let raw = decoded.trim();
+            let original = decoded.trim_end_matches(['\r','\n']);
+            let raw = original.trim();
+            let line_number = self.physical_line.to_string();
+            let byte_offset = (self.stream_offset - self.line_buf.len() as u64).to_string();
             if raw.is_empty() {
                 continue;
             }
@@ -936,9 +981,11 @@ impl<R: Read> RecordStream for LineRecordStream<R> {
                         Ok(val) => {
                             let mut fields = HashMap::new();
                             flatten_json_value("", &val, &mut fields);
-                            Some(Ok((fields, raw.to_string())))
+                            fields.insert("source_record_num".into(), line_number);
+                            fields.insert("byte_offset".into(), byte_offset);
+                            Some(Ok((fields, original.to_string())))
                         }
-                        Err(e) => Some(Err((format!("JSONL parse error: {e}"), raw.to_string()))),
+                        Err(e) => Some(Err((format!("JSONL parse error on line {line_number}: {e}"), original.to_string()))),
                     };
                 }
                 UniversalFormat::Syslog | UniversalFormat::CompressedSyslog => {
@@ -946,12 +993,16 @@ impl<R: Read> RecordStream for LineRecordStream<R> {
                     if !parse_syslog_line_with_ctx(raw, &mut self.ctx, &mut fields) {
                         continue;
                     }
-                    return Some(Ok((fields, raw.to_string())));
+                    fields.insert("source_record_num".into(), line_number);
+                    fields.insert("byte_offset".into(), byte_offset);
+                    return Some(Ok((fields, original.to_string())));
                 }
                 _ => {
                     let mut fields = HashMap::new();
                     fields.insert("message".to_string(), raw.to_string());
-                    return Some(Ok((fields, raw.to_string())));
+                    fields.insert("source_record_num".into(), line_number);
+                    fields.insert("byte_offset".into(), byte_offset);
+                    return Some(Ok((fields, original.to_string())));
                 }
             }
         }
@@ -1016,10 +1067,215 @@ impl RecordStream for JsonArrayRecordStream {
     }
 }
 
+
+/// Bounded binary fallback: ASCII and ASCII-range UTF-16LE/BE printable runs.
+/// These are strings, not parsed system events. Offsets refer to decoded bytes.
+struct BinaryStringStream {
+    rx: std::sync::mpsc::Receiver<RecordResult>,
+}
+impl RecordStream for BinaryStringStream {
+    fn next_record(&mut self) -> Option<RecordResult> { self.rx.recv().ok() }
+}
+struct StringRun {
+    data: Vec<u8>,
+    start: u64,
+    encoding: &'static str,
+}
+impl StringRun {
+    fn new(encoding: &'static str) -> Self { Self { data: Vec::new(), start: 0, encoding } }
+    fn emit(&mut self, tx: &std::sync::mpsc::SyncSender<RecordResult>) -> bool {
+        if self.data.len() < 4 { self.data.clear(); return true; }
+        let raw = String::from_utf8_lossy(&self.data).into_owned();
+        let fields = HashMap::from([
+            ("message".into(), raw.clone()),
+            ("artifact_kind".into(), "extracted_binary_string".into()),
+            ("norm_log_source".into(), "binary_strings".into()),
+            ("string_encoding".into(), self.encoding.into()),
+            ("byte_offset".into(), self.start.to_string()),
+            ("stamp_status".into(), "unresolved_binary_string".into()),
+        ]);
+        self.data.clear();
+        tx.send(Ok((fields, raw))).is_ok()
+    }
+    fn push(&mut self, c: Option<u8>, offset: u64, tx: &std::sync::mpsc::SyncSender<RecordResult>) -> bool {
+        const MAX_RUN: usize = 65536;
+        if let Some(b) = c {
+            if self.data.is_empty() { self.start = offset; }
+            self.data.push(b);
+            if self.data.len() >= MAX_RUN {
+                // Report long-string segmentation and retain overlap for ordinary IOC lengths.
+                let overlap = self.data[MAX_RUN-1024..].to_vec();
+                if !self.emit(tx) { return false; }
+                let stride = if self.encoding == "ASCII" { 1 } else { 2 };
+                self.start = offset - (overlap.len() as u64 - 1) * stride;
+                self.data = overlap;
+            }
+            true
+        } else { self.emit(tx) }
+    }
+}
+fn printable(b: u8) -> Option<u8> { (b >= 0x20 && b <= 0x7e).then_some(b) }
+impl BinaryStringStream {
+    fn new(path: &Path) -> Result<Self> {
+        // The reader is created inside the worker, so Box<dyn Read> need not be Send.
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        std::thread::spawn(move || {
+            let mut reader = match open_path_decompressed_reader(&path) {
+                Ok(r) => r,
+                Err(e) => { let _ = tx.send(Err((format!("Binary read: {e}"), String::new()))); return; }
+            };
+            let mut runs = [StringRun::new("ASCII"), StringRun::new("UTF-16LE"), StringRun::new("UTF-16BE"), StringRun::new("UTF-16LE"), StringRun::new("UTF-16BE")];
+            let mut prev = None;
+            let mut pos = 0u64;
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => { let _ = tx.send(Err((format!("Binary read at {pos}: {e}"), String::new()))); break; }
+                };
+                for &b in &buf[..n] {
+                    if !runs[0].push(printable(b), pos, &tx) { return; }
+                    if let Some(a) = prev {
+                        let j = if (pos-1) % 2 == 0 { 1 } else { 3 };
+                        if !runs[j].push(if b == 0 { printable(a) } else { None }, pos-1, &tx) { return; }
+                        if !runs[j+1].push(if a == 0 { printable(b) } else { None }, pos-1, &tx) { return; }
+                    }
+                    prev = Some(b);
+                    pos += 1;
+                }
+            }
+            for run in &mut runs { if !run.emit(&tx) { return; } }
+        });
+        Ok(Self { rx })
+    }
+}
+
+/// Archive members are individually staged under an examiner-owned temporary
+/// directory, never extracted using archive paths. Every member has independent
+/// parser state and a unique index/path locator. Resource limits are explicit.
+struct ArchiveRecordStream {
+    rx: std::sync::mpsc::Receiver<RecordResult>,
+}
+impl RecordStream for ArchiveRecordStream {
+    fn next_record(&mut self) -> Option<RecordResult> { self.rx.recv().ok() }
+}
+const MAX_ARCHIVE_DEPTH: usize = 4;
+const MAX_ARCHIVE_MEMBERS: usize = 100_000;
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+fn archive_member_records(
+    reader: &mut impl Read, member: &str, basename: &str, depth: usize,
+    remaining: &mut u64, tx: &std::sync::mpsc::SyncSender<RecordResult>,
+) -> Result<bool> {
+    let dir = tempfile::tempdir()?;
+    // Only the sanitized basename is used on disk; full original member path
+    // is preserved in the record and never interpreted as an extraction path.
+    let safe: String = basename.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c,'.'|'_'|'-') { c } else { '_' }).take(180).collect();
+    let safe = if safe.is_empty() || safe == "." || safe == ".." { "member".to_string() } else { format!("evidence_{safe}") };
+    let path = dir.path().join(safe);
+    let mut out = File::create(&path)?;
+    let bytes = std::io::copy(&mut reader.take(remaining.saturating_add(1)), &mut out)?;
+    drop(out);
+    anyhow::ensure!(bytes <= *remaining, "archive decompressed byte budget exceeded");
+    *remaining -= bytes;
+    let mut format = detect_format(&path)?;
+    if format == UniversalFormat::Excel { format = UniversalFormat::BinaryStrings; }
+    let mut stream = open_record_stream_depth(&path, format, depth + 1)?;
+    let mut record = 0u64;
+    while let Some(item) = stream.next_record() {
+        record += 1;
+        let item = match item {
+            Ok((mut fields, raw)) => {
+                let locator = match fields.remove("archive_member") {
+                    Some(inner) => format!("{member}!{inner}"),
+                    None => member.to_string(),
+                };
+                fields.insert("archive_member".into(), locator);
+                fields.entry("source_record_num".into()).or_insert_with(|| record.to_string());
+                Ok((fields, raw))
+            }
+            Err((error, raw)) => Err((format!("Archive member {member}, record {record}: {error}"), raw)),
+        };
+        if tx.send(item).is_err() { return Ok(false); }
+    }
+    Ok(true)
+}
+
+impl ArchiveRecordStream {
+    fn new(path: &Path, depth: usize) -> Result<Self> {
+        anyhow::ensure!(depth < MAX_ARCHIVE_DEPTH, "nested archive depth limit reached");
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let mut remaining = MAX_ARCHIVE_BYTES;
+                if compression_and_inner_name(&path).0 == CompressionKind::Zip {
+                    let mut archive = zip::ZipArchive::new(File::open(&path)?)?;
+                    for i in 0..archive.len() {
+                        anyhow::ensure!(i < MAX_ARCHIVE_MEMBERS, "ZIP member count limit reached");
+                        let mut entry = archive.by_index(i)?;
+                        if entry.is_dir() { continue; }
+                        let name = entry.name().to_string();
+                        let member = format!("[{i}]{name}");
+                        if entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000) {
+                            if tx.send(Err((format!("Archive member {member}: symlink not followed"), String::new()))).is_err() { return Ok(()); }
+                            continue;
+                        }
+                        let base = name.rsplit(['/', '\\']).next().unwrap_or("member");
+                        match archive_member_records(&mut entry, &member, base, depth, &mut remaining, &tx) {
+                            Ok(true) => {}, Ok(false) => return Ok(()),
+                            Err(e) => if tx.send(Err((format!("Archive member {member}: {e:#}"), String::new()))).is_err() { return Ok(()); },
+                        }
+                    }
+                } else {
+                    let reader = open_path_decompressed_reader(&path)?;
+                    let mut archive = tar::Archive::new(reader);
+                    for (i, item) in archive.entries()?.enumerate() {
+                        anyhow::ensure!(i < MAX_ARCHIVE_MEMBERS, "TAR member count limit reached");
+                        let mut entry = item?;
+                        let name = entry.path()?.to_string_lossy().into_owned();
+                        let member = format!("[{i}]{name}");
+                        if entry.header().entry_type().is_dir() { continue; }
+                        if !entry.header().entry_type().is_file() {
+                            if tx.send(Err((format!("Archive member {member}: non-regular entry not followed"), String::new()))).is_err() { return Ok(()); }
+                            continue;
+                        }
+                        let base = name.rsplit(['/', '\\']).next().unwrap_or("member");
+                        match archive_member_records(&mut entry, &member, base, depth, &mut remaining, &tx) {
+                            Ok(true) => {}, Ok(false) => return Ok(()),
+                            Err(e) => if tx.send(Err((format!("Archive member {member}: {e:#}"), String::new()))).is_err() { return Ok(()); },
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result { let _ = tx.send(Err((format!("Archive coverage incomplete: {e:#}"), String::new()))); }
+        });
+        Ok(Self { rx })
+    }
+}
+
 fn open_record_stream(
     source_path: &Path,
     format: UniversalFormat,
 ) -> Result<Box<dyn RecordStream>> {
+    open_record_stream_depth(source_path, format, 0)
+}
+
+fn open_record_stream_depth(source_path: &Path, format: UniversalFormat, depth: usize) -> Result<Box<dyn RecordStream>> {
+    if format != UniversalFormat::Excel && (compression_and_inner_name(source_path).0 == CompressionKind::Zip || is_tar_container(source_path)) {
+        return Ok(Box::new(ArchiveRecordStream::new(source_path, depth)?));
+    }
+    if format == UniversalFormat::BinaryStrings {
+        return Ok(Box::new(BinaryStringStream::new(source_path)?));
+    }
+    // Archive member CSV/TSV retains original text/record provenance. Top-level
+    // tabular imports continue using the structured CSV/Excel importers.
+    if matches!(format, UniversalFormat::CompressedCsv | UniversalFormat::CompressedTsv) {
+        return Ok(Box::new(LineRecordStream::new(open_path_decompressed_reader(source_path)?, format, source_path)));
+    }
     match format {
         UniversalFormat::CompressedJsonLines | UniversalFormat::CompressedSyslog => {
             let reader = open_path_decompressed_reader(source_path)?;

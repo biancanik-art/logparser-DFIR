@@ -2105,6 +2105,7 @@ pub struct DiscoveredEvidenceFile {
     pub extension: String,
     pub size_bytes: u64,
     pub is_compressed: bool,
+    pub detected_format: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2284,24 +2285,25 @@ pub fn inventory_evidence(root: &Path, max_depth: usize) -> EvidenceInventory {
             }
             inventory.regular_files_seen += 1;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let lower = name.to_ascii_lowercase();
-            let is_compressed = [".gz", ".xz", ".bz2", ".zip"].iter().any(|suffix| lower.ends_with(*suffix));
             if let Err(e) = std::fs::File::open(&path) {
                 inventory.scan_errors.push(format!("{}: {e}", path.display()));
                 continue;
             }
-            if !is_compressed && !is_forensic_evidence_file(&name)
-                && !crate::universal_import::looks_like_text_file(&path)
-            {
-                inventory.unsupported_files.push(path.to_string_lossy().into_owned());
-                continue;
-            }
+            let is_compressed = crate::universal_import::compression_and_inner_name(&path).0 != crate::universal_import::CompressionKind::None;
+            let detected_format = match crate::universal_import::detect_format(&path) {
+                Ok(format) => format!("{format:?}"),
+                Err(e) => {
+                    inventory.scan_errors.push(format!("{}: format detection: {e:#}", path.display()));
+                    continue;
+                }
+            };
             inventory.files.push(DiscoveredEvidenceFile {
                 path: path.to_string_lossy().into_owned(),
                 name,
                 extension: path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
                 size_bytes: metadata.len(),
                 is_compressed,
+                detected_format,
             });
         }
     }
