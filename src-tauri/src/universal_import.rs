@@ -424,6 +424,11 @@ pub fn extract_normalized_fields(
     let mut norm_process = None;
     let mut norm_req_id = None;
 
+    if let Some(value) = raw_fields.get("timestamp").or_else(|| raw_fields.get("norm_time")) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
+            norm_time = Some(dt.with_timezone(&Utc).to_rfc3339());
+        }
+    }
     for (k, v) in raw_fields {
         let lk = k.to_ascii_lowercase();
         let val = v.trim();
@@ -432,6 +437,7 @@ pub fn extract_normalized_fields(
         }
 
         if norm_time.is_none()
+            && !raw_fields.get("stamp_status").is_some_and(|s| s.starts_with("unresolved") || s == "continuation_undated")
             && (lk.contains("time")
                 || lk.contains("timestamp")
                 || lk == "date"
@@ -558,6 +564,10 @@ pub fn import_stream_into_db(
         ("norm_log_source", "Log Source"),
         ("norm_noise", "Noise Classification"),
         ("raw_evidence", "Original Evidence"),
+        ("original_stamp", "Original Timestamp"),
+        ("stamp_status", "Timestamp Status"),
+        ("year_hint", "Filename Year Hint"),
+        ("previous_stamp_hint", "Previous Timestamp Hint"),
     ];
 
     let mut all_headers = Vec::new();
@@ -848,6 +858,7 @@ fn insert_batch(
                         "norm_log_source" => values.push(Some(norm_log_source.clone())),
                         "norm_noise" => values.push(norm_noise.clone()),
                         "raw_evidence" => values.push(Some(raw_str.clone())),
+                        "original_stamp" | "stamp_status" | "year_hint" | "previous_stamp_hint" => values.push(fields.get(name).cloned()),
                         _ => values.push(None),
                     },
                     ColumnSource::Field(key) => values.push(fields.get(key).cloned()),
@@ -1144,6 +1155,7 @@ struct LogStreamContext {
     source_name: String,
     source_path_lower: String,
     default_offset_secs: Option<i32>,
+    host_timezone: Option<chrono_tz::Tz>,
     pending_bash_epoch: Option<i64>,
     last_seen_timestamp: Option<String>,
     fallback_year: i32,
@@ -1154,11 +1166,13 @@ impl LogStreamContext {
         let (_, inner_name) = compression_and_inner_name(path);
         let source_path_lower = path.to_string_lossy().to_ascii_lowercase();
         let fallback_year = infer_fallback_year(path, &inner_name);
-        let default_offset_secs = infer_host_default_offset_secs(path);
+        let host_timezone = infer_host_timezone(path);
+        let default_offset_secs = None;
         Self {
             source_name: inner_name,
             source_path_lower,
             default_offset_secs,
+            host_timezone,
             pending_bash_epoch: None,
             last_seen_timestamp: None,
             fallback_year,
@@ -1166,139 +1180,69 @@ impl LogStreamContext {
     }
 }
 
-fn infer_fallback_year(path: &Path, inner_name: &str) -> i32 {
-    // Prefer a rotated date suffix like `messages-20261201` -> 2026
+fn infer_fallback_year(_path: &Path, inner_name: &str) -> i32 {
+    // A rotated filename is contextual evidence, not proof of the event year.
+    // Never use the acquisition/host clock or copied file modification time.
     for seg in inner_name.split(|c: char| !c.is_ascii_digit()) {
-        if seg.len() == 8 && (seg.starts_with("20") || seg.starts_with("19")) {
-            if let Ok(year) = seg[..4].parse::<i32>() {
-                if (1990..=2100).contains(&year) {
-                    return year;
-                }
+        if seg.len() == 8 {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(seg, "%Y%m%d") {
+                return date.year();
             }
         }
     }
-    if let Ok(meta) = std::fs::metadata(path) {
-        if let Ok(mtime) = meta.modified() {
-            let dt: DateTime<Utc> = mtime.into();
-            return dt.year();
-        }
-    }
-    Utc::now().year()
+    0
 }
 
-fn infer_host_default_offset_secs(source_path: &Path) -> Option<i32> {
-    // 1. Walk up looking for `<root>/etc/localtime` (TZif binary or symlink)
-    let mut cur = source_path.parent();
-    for _ in 0..5 {
-        let Some(dir) = cur else { break };
-        let localtime = dir.join("etc").join("localtime");
-        if localtime.exists() {
-            if let Ok(target) = std::fs::read_link(&localtime) {
-                let tstr = target.to_string_lossy();
-                if let Some(pos) = tstr.find("zoneinfo") {
-                    let tz_name = tstr[pos + "zoneinfo".len()..].trim_start_matches(['/', '\\']);
-                    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
-                        let probe = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single()?;
-                        use chrono::Offset;
-                        return Some(tz.offset_from_utc_datetime(&probe.naive_utc()).fix().local_minus_utc());
-                    }
-                }
-            }
-            if let Ok(bytes) = std::fs::read(&localtime) {
-                if let Some(secs) = parse_tzif_footer_offset_secs(&bytes) {
-                    return Some(secs);
-                }
+fn infer_host_timezone(source_path: &Path) -> Option<chrono_tz::Tz> {
+    // Restrict inference to the host's nearest identifiable var/log tree, never
+    // use the examiner's /etc/localtime when analyzing detached evidence.
+    for dir in source_path.ancestors().skip(1) {
+        if dir.file_name().and_then(|n| n.to_str()) != Some("log") { continue; }
+        let Some(var) = dir.parent() else { continue; };
+        if var.file_name().and_then(|n| n.to_str()) != Some("var") { continue; }
+        let Some(root) = var.parent() else { continue; };
+        if root.parent().is_none() { return None; }
+        let etc = root.join("etc");
+        let localtime = etc.join("localtime");
+        if let Ok(target) = std::fs::read_link(&localtime) {
+            let tstr = target.to_string_lossy();
+            if let Some((_, name)) = tstr.split_once("zoneinfo/") {
+                if let Ok(tz) = name.parse::<chrono_tz::Tz>() { return Some(tz); }
             }
         }
-        cur = dir.parent();
-    }
-
-    // 2. Check sibling `messages` / `syslog` / `messages-*` in the same or `var/log` dir for an RFC3339 offset.
-    if let Some(parent) = source_path.parent() {
-        for dir in [Some(parent), parent.parent()] {
-            let Some(d) = dir else { continue };
-            for candidate in ["messages", "syslog"] {
-                let p = d.join(candidate);
-                if p.is_file() && p != source_path {
-                    if let Some(secs) = sniff_rfc3339_offset_from_file(&p) {
-                        return Some(secs);
+        for name in ["timezone", "sysconfig/clock"] {
+            let path = etc.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_file() || meta.len() > 16384 { continue; }
+                if let Ok(contents) = std::fs::read_to_string(&path) {
+                    for line in contents.lines() {
+                        let value = line.trim();
+                        let value = value.strip_prefix("TIMEZONE=").unwrap_or(value).trim_matches('"').trim_matches('\'');
+                        if let Ok(tz) = value.parse::<chrono_tz::Tz>() { return Some(tz); }
                     }
                 }
             }
         }
+        return None;
     }
     None
 }
 
-fn parse_tzif_footer_offset_secs(bytes: &[u8]) -> Option<i32> {
-    if bytes.len() < 44 || !bytes.starts_with(b"TZif") {
-        return None;
+fn resolve_local_stamp(naive: NaiveDateTime, ctx: &LogStreamContext, explicit_offset: Option<i32>) -> Option<String> {
+    if let Some(secs) = explicit_offset {
+        return FixedOffset::east_opt(secs)?.from_local_datetime(&naive).single()
+            .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
     }
-    // TZif v2+ ends with `\n<POSIX-TZ-STRING>\n`
-    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    let nl = trimmed.iter().rposition(|&b| b == b'\n')?;
-    let posix = std::str::from_utf8(&trimmed[nl + 1..]).ok()?.trim();
-    if posix.is_empty() {
-        return None;
+    if let Some(tz) = ctx.host_timezone {
+        // Ambiguous and nonexistent DST times remain unresolved.
+        return tz.from_local_datetime(&naive).single()
+            .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
     }
-    // Parse standard offset after leading alphabetic/bracketed zone name (e.g. `CET-1CEST...`, `EST5EDT`, `UTC0`)
-    let rest = if posix.starts_with('<') {
-        posix.split_once('>')?.1
-    } else {
-        posix.trim_start_matches(|c: char| c.is_ascii_alphabetic())
-    };
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '+' || c == '-' || c == ':'))
-        .unwrap_or(rest.len());
-    let off_str = &rest[..end];
-    if off_str.is_empty() {
-        return None;
-    }
-    // POSIX TZ sign is inverted: negative means east of UTC (`CET-1` => UTC+1).
-    let (posix_sign, digits) = if let Some(s) = off_str.strip_prefix('-') {
-        (1, s)
-    } else if let Some(s) = off_str.strip_prefix('+') {
-        (-1, s)
-    } else {
-        (-1, off_str)
-    };
-    let mut parts = digits.split(':');
-    let hours: i32 = parts.next()?.parse().ok()?;
-    let mins: i32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
-    let secs = posix_sign * (hours * 3600 + mins * 60);
-    if (-14 * 3600..=14 * 3600).contains(&secs) {
-        Some(secs)
-    } else {
-        None
-    }
-}
-
-fn sniff_rfc3339_offset_from_file(path: &Path) -> Option<i32> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    for _ in 0..32 {
-        line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
-        }
-        let first_tok = line.split_whitespace().next().unwrap_or("");
-        if let Ok(dt) = DateTime::parse_from_rfc3339(first_tok) {
-            return Some(dt.offset().local_minus_utc());
-        }
+    if let Some(secs) = ctx.default_offset_secs {
+        return FixedOffset::east_opt(secs)?.from_local_datetime(&naive).single()
+            .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
     }
     None
-}
-
-fn format_utc_from_naive(naive: NaiveDateTime, offset_secs: Option<i32>) -> String {
-    if let Some(secs) = offset_secs {
-        if let Some(offset) = FixedOffset::east_opt(secs) {
-            if let Some(dt) = offset.from_local_datetime(&naive).single() {
-                return dt.with_timezone(&Utc).to_rfc3339();
-            }
-        }
-    }
-    DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).to_rfc3339()
 }
 
 fn decode_hex_proctitle(hex: &str) -> Option<String> {
@@ -1443,10 +1387,14 @@ fn parse_salt_minion_line(
     let Ok(naive) = NaiveDateTime::parse_from_str(&ts_norm, "%Y-%m-%d %H:%M:%S%.f") else {
         return false;
     };
-    fields.insert(
-        "timestamp".to_string(),
-        format_utc_from_naive(naive, ctx.default_offset_secs),
-    );
+    fields.insert("original_stamp".into(), ts_norm);
+    match resolve_local_stamp(naive, ctx, None) {
+        Some(ts) => {
+            fields.insert("timestamp".into(), ts);
+            fields.insert("stamp_status".into(), "host_zone_resolved".into());
+        }
+        None => { fields.insert("stamp_status".into(), "unresolved_local".into()); }
+    }
 
     let mut remainder = rest;
     let mut brackets = Vec::new();
@@ -1544,8 +1492,8 @@ fn parse_web_access_line(line: &str, fields: &mut HashMap<String, String>) -> bo
 
 fn try_parse_leading_iso_or_split_timestamp(
     line: &str,
-    default_offset_secs: Option<i32>,
-) -> Option<(String, Option<i32>, &str)> {
+    ctx: &LogStreamContext,
+) -> Option<(Option<String>, String, Option<i32>, &str)> {
     // Matches `YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|[+-]HH:?MM)?` before splitting on whitespace,
     // preventing `HH:MM:SS` from leaking into hostname/user columns.
     let bytes = line.as_bytes();
@@ -1616,7 +1564,8 @@ fn try_parse_leading_iso_or_split_timestamp(
     let rest = line[end..].trim_start();
     if let Ok(dt) = DateTime::parse_from_rfc3339(&ts_raw) {
         return Some((
-            dt.with_timezone(&Utc).to_rfc3339(),
+            Some(dt.with_timezone(&Utc).to_rfc3339()),
+            line[..end].to_string(),
             Some(dt.offset().local_minus_utc()),
             rest,
         ));
@@ -1630,7 +1579,8 @@ fn try_parse_leading_iso_or_split_timestamp(
     };
     if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized_space) {
         return Some((
-            dt.with_timezone(&Utc).to_rfc3339(),
+            Some(dt.with_timezone(&Utc).to_rfc3339()),
+            line[..end].to_string(),
             Some(dt.offset().local_minus_utc()),
             rest,
         ));
@@ -1639,8 +1589,8 @@ fn try_parse_leading_iso_or_split_timestamp(
     let naive = NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S"))
         .ok()?;
-    let utc = format_utc_from_naive(naive, explicit_offset.or(default_offset_secs));
-    Some((utc, explicit_offset, rest))
+    let utc = resolve_local_stamp(naive, ctx, explicit_offset);
+    Some((utc, line[..end].to_string(), explicit_offset, rest))
 }
 
 fn is_log_level_token(tok: &str) -> bool {
@@ -1789,16 +1739,17 @@ fn parse_syslog_line_with_ctx(
     }
 
     // 5. ISO-8601 or split `YYYY-MM-DD HH:MM:SS` (`messages`, `amazon-ssm-agent`, `mysqld`, `errors.log`)
-    if let Some((utc_ts, explicit_off, rest)) =
-        try_parse_leading_iso_or_split_timestamp(line, ctx.default_offset_secs)
+    if let Some((utc_ts, original, explicit_off, rest)) =
+        try_parse_leading_iso_or_split_timestamp(line, ctx)
     {
-        if ctx.default_offset_secs.is_none() {
-            if let Some(off) = explicit_off {
-                ctx.default_offset_secs = Some(off);
-            }
+        fields.insert("original_stamp".into(), original);
+        if let Some(utc_ts) = utc_ts {
+            fields.insert("timestamp".into(), utc_ts.clone());
+            fields.insert("stamp_status".into(), if explicit_off.is_some() { "explicit_offset" } else { "host_zone_resolved" }.into());
+            ctx.last_seen_timestamp = Some(utc_ts);
+        } else {
+            fields.insert("stamp_status".into(), "unresolved_local".into());
         }
-        fields.insert("timestamp".to_string(), utc_ts.clone());
-        ctx.last_seen_timestamp = Some(utc_ts);
 
         let mut tokens = rest.split_whitespace();
         let first = tokens.next();
@@ -1845,13 +1796,13 @@ fn parse_syslog_line_with_ctx(
     if parts.len() >= 4 {
         let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         if months.contains(&parts[0]) && parts[2].contains(':') {
-            let raw_ts = format!("{} {} {} {}", ctx.fallback_year, parts[0], parts[1], parts[2]);
-            let parsed_ts = NaiveDateTime::parse_from_str(&raw_ts, "%Y %b %e %H:%M:%S")
-                .or_else(|_| NaiveDateTime::parse_from_str(&raw_ts, "%Y %b %d %H:%M:%S"))
-                .map(|naive| format_utc_from_naive(naive, ctx.default_offset_secs))
-                .unwrap_or_else(|_| format!("{} {} {}", parts[0], parts[1], parts[2]));
-            fields.insert("timestamp".to_string(), parsed_ts.clone());
-            ctx.last_seen_timestamp = Some(parsed_ts);
+            fields.insert("original_stamp".into(), format!("{} {} {}", parts[0], parts[1], parts[2]));
+            // RFC3164 lacks a year. A rotated filename only suggests a year;
+            // it can span a year boundary. Preserve the hint without asserting UTC.
+            if ctx.fallback_year != 0 {
+                fields.insert("year_hint".into(), ctx.fallback_year.to_string());
+            }
+            fields.insert("stamp_status".into(), "unresolved_year".into());
             fields.insert("hostname".to_string(), parts[3].to_string());
             if let Some(proc_tok) = parts.get(4) {
                 fields.insert(
@@ -1878,7 +1829,8 @@ fn parse_syslog_line_with_ctx(
         fields.insert("timestamp".to_string(), embedded_ts);
     } else if ctx.source_name.contains("cloud-init") {
         if let Some(ref carried) = ctx.last_seen_timestamp {
-            fields.insert("timestamp".to_string(), carried.clone());
+            fields.insert("previous_stamp_hint".into(), carried.clone());
+            fields.insert("stamp_status".into(), "continuation_undated".into());
         }
     }
     fields.insert("message".to_string(), line.to_string());
@@ -1891,6 +1843,7 @@ fn parse_syslog_line(line: &str, fields: &mut HashMap<String, String>) {
         source_name: String::new(),
         source_path_lower: String::new(),
         default_offset_secs: None,
+        host_timezone: None,
         pending_bash_epoch: None,
         last_seen_timestamp: None,
         fallback_year: Utc::now().year(),
@@ -2054,6 +2007,7 @@ mod tests {
             source_name: "audit.log-20261201.xz".into(),
             source_path_lower: "/var/log/audit/audit.log-20261201.xz".into(),
             default_offset_secs: Some(3600),
+            host_timezone: None,
             pending_bash_epoch: None,
             last_seen_timestamp: None,
             fallback_year: 2026,
@@ -2204,5 +2158,33 @@ mod tests {
         assert_eq!(s_zip, sample);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod linux_stamp_integrity_tests {
+    use super::*;
+    #[test]
+    fn local_times_use_event_date_and_unresolved_times_stay_unresolved() {
+        let mut ctx = LogStreamContext::for_path(Path::new("messages"));
+        ctx.host_timezone = Some("Europe/Berlin".parse().unwrap());
+        ctx.default_offset_secs = None;
+        let mut fields = HashMap::new();
+        parse_syslog_line_with_ctx("2026-07-01 12:00:00 host sshd: test", &mut ctx, &mut fields);
+        assert_eq!(fields.get("timestamp").map(String::as_str), Some("2026-07-01T10:00:00+00:00"));
+        fields.clear();
+        parse_syslog_line_with_ctx("2026-12-01 12:00:00 host sshd: test", &mut ctx, &mut fields);
+        assert_eq!(fields.get("timestamp").map(String::as_str), Some("2026-12-01T11:00:00+00:00"));
+        fields.clear();
+        parse_syslog_line_with_ctx("2026-10-25 02:30:00 host sshd: test", &mut ctx, &mut fields);
+        assert!(!fields.contains_key("timestamp"));
+        ctx.host_timezone = None;
+        fields.clear();
+        parse_syslog_line_with_ctx("2026-07-01 12:00:00 host sshd: test", &mut ctx, &mut fields);
+        assert!(!fields.contains_key("timestamp"));
+        fields.clear();
+        parse_syslog_line_with_ctx("Dec  4 12:00:00 host sshd: test", &mut ctx, &mut fields);
+        assert_eq!(fields.get("stamp_status").map(String::as_str), Some("unresolved_year"));
+        assert!(!fields.contains_key("timestamp"));
     }
 }
