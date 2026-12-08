@@ -7304,6 +7304,12 @@
     await loadHuntSessionPage(1);
     const errorCount = (built.sourceErrors || []).length;
     crossSearchStatus.textContent = `Hunt complete: ${built.totalMatches} matching records; ${built.undatedMatches || 0} undated/unresolved (not confirmed inside the window). ${built.successfulSources}/${built.totalSources} sources processed. Coverage: ${built.coverageStatus}; ${errorCount} source warnings/errors. ${built.heuristicallyFilteredRows || 0} rows excluded by explicitly selected date-only filters.`;
+    const huntingBar = document.getElementById("hunting-actions-bar");
+    const huntingTitle = document.getElementById("hunting-findings-title");
+    if (huntingBar && huntingTitle) {
+      huntingBar.classList.remove("hidden");
+      huntingTitle.textContent = crossSearchStatus.textContent;
+    }
     crossSearchResults.innerHTML = "";
     const panel = document.createElement("div");
     panel.className = "cross-file-result-card";
