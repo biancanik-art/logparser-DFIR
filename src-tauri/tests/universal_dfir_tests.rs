@@ -146,8 +146,8 @@ fn test_cosmos_jsonl_analytics_and_completeness() {
     let summary = compute_log_analytics_summary(&conn).expect("analytics succeeds");
     assert_eq!(summary.total_records, 5);
     assert_eq!(summary.parse_failures, 1);
-    assert_eq!(summary.min_time.as_deref(), Some("2026-10-23T10:00:00+00:00"));
-    assert_eq!(summary.max_time.as_deref(), Some("2026-10-23T12:00:00+00:00"));
+    assert_eq!(summary.min_time.as_deref(), Some("2026-10-23T10:00:00Z"));
+    assert_eq!(summary.max_time.as_deref(), Some("2026-10-23T12:00:00Z"));
 
     // RU charge sum: 3.5 + 14.2 + 2.1 + 8.0 + 9.5 = 37.3
     assert!((summary.total_request_charge_ru.unwrap() - 37.3).abs() < 0.001);
@@ -724,7 +724,7 @@ fn test_recursive_folder_scan_and_batch_evidence_discovery() {
     ))
     .expect("recursive scan succeeds");
 
-    assert_eq!(summary.total_files_found, 4, "Must find exactly 4 forensic files and skip .tmp/.git");
+    assert_eq!(summary.total_files_found, 6, "Must inventory all 6 regular files including .tmp and hidden .git");
     assert!(summary.total_bytes > 0);
 
     let found_names: Vec<String> = summary.files.iter().map(|f| f.name.clone()).collect();
@@ -732,8 +732,8 @@ fn test_recursive_folder_scan_and_batch_evidence_discovery() {
     assert!(found_names.contains(&"Security.evtx".to_string()));
     assert!(found_names.contains(&"cloudtrail.json.gz".to_string()));
     assert!(found_names.contains(&"firewall_traffic.csv".to_string()));
-    assert!(!found_names.contains(&"temp_buffer.tmp".to_string()));
-    assert!(!found_names.contains(&"HEAD".to_string()));
+    assert!(found_names.contains(&"temp_buffer.tmp".to_string()));
+    assert!(found_names.contains(&"HEAD".to_string()));
 
     let jsonl_gz_entry = summary.files.iter().find(|f| f.name == "endpoint_activity.jsonl.gz").unwrap();
     assert!(jsonl_gz_entry.is_compressed);
@@ -1005,6 +1005,7 @@ fn test_export_multi_file_forensic_workbook_aggregates_all_users_and_searched_io
     let res = log_parser_lib::universal_export::export_multi_file_forensic_workbook(
         &targets,
         Some(&batch_results),
+        None,
         &export_xlsx,
         "Examiner A",
     ).unwrap();

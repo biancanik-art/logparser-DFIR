@@ -265,8 +265,28 @@ pub fn normalize_timestamp_column_with_options_guarded(
         columns,
         naive_timezone,
         date_convention,
+        true,
         |_, _| Ok(()),
         is_current,
+    )
+}
+
+/// Populates `_row_time` as an unconfirmed fallback for legacy intel/analyst
+/// queries without turning an assumed default into an examiner source rule.
+pub(crate) fn normalize_timestamp_column_auto_fallback(
+    conn: &mut Connection,
+    columns: &[ColumnMeta],
+    naive_timezone: Option<&str>,
+    date_convention: Option<&str>,
+) -> Result<TimestampNormalizationSummary> {
+    normalize_timestamp_column_with_progress_and_guard(
+        conn,
+        columns,
+        naive_timezone,
+        date_convention,
+        false,
+        |_, _| Ok(()),
+        || Ok(true),
     )
 }
 
@@ -282,6 +302,7 @@ fn normalize_timestamp_column_with_progress(
         columns,
         naive_timezone,
         date_convention,
+        true,
         after_batch,
         || Ok(true),
     )
@@ -292,6 +313,7 @@ fn normalize_timestamp_column_with_progress_and_guard(
     columns: &[ColumnMeta],
     naive_timezone: Option<&str>,
     date_convention: Option<&str>,
+    examiner_confirmed: bool,
     mut after_batch: impl FnMut(i64, i64) -> Result<()>,
     mut is_current: impl FnMut() -> Result<bool>,
 ) -> Result<TimestampNormalizationSummary> {
@@ -401,6 +423,7 @@ fn normalize_timestamp_column_with_progress_and_guard(
             &column.sql_name,
             resolved_date_convention,
             resolver.as_ref(),
+            examiner_confirmed,
         )?;
 
         // Publication is already durable and active. Reclaim the prior generation in bounded
@@ -550,6 +573,7 @@ fn publish_row_time_staging_table(
     source_column: &str,
     date_convention: Option<DateConvention>,
     resolver: Option<&TimezoneResolver>,
+    examiner_confirmed: bool,
 ) -> Result<String> {
     let backup_name = unique_row_time_object_name("_row_time_previous");
     let stage = db::quote_ident(claim.stage_name());
@@ -577,11 +601,24 @@ fn publish_row_time_staging_table(
          ALTER TABLE {stage} RENAME TO _row_time;"
     ))?;
     tx.execute("DELETE FROM _row_time_info", [])?;
+    let has_examiner_confirmed: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('_row_time_info') WHERE name = 'examiner_confirmed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_examiner_confirmed {
+        tx.execute(
+            "ALTER TABLE _row_time_info ADD COLUMN examiner_confirmed INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
     tx.execute(
         "INSERT INTO _row_time_info (
             binding_version, source_column, schema_sha256, import_sha256, row_count,
-            date_convention, timezone_applied, completed_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            date_convention, timezone_applied, completed_at, examiner_confirmed
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             ROW_TIME_BINDING_VERSION,
             source_column,
@@ -591,6 +628,7 @@ fn publish_row_time_staging_table(
             date_convention.map(DateConvention::label),
             resolver.map(TimezoneResolver::label),
             chrono::Utc::now().to_rfc3339(),
+            if examiner_confirmed { 1i64 } else { 0i64 },
         ],
     )?;
     tx.commit()?;
@@ -1315,10 +1353,35 @@ pub(crate) fn validated_hunt_time_rule(conn: &Connection, columns: &[ColumnMeta]
         return Ok((None, HuntTimeRule::default()));
     };
     require_row_time_binding(conn, columns, &binding.source_column)?;
-    let rule = conn.query_row(
-        "SELECT timezone_applied, date_convention FROM _row_time_info ORDER BY rowid DESC LIMIT 1",
-        [], |row| Ok(HuntTimeRule { timezone: row.get(0)?, date_convention: row.get(1)?, year: None }),
-    )?;
+    let has_examiner_confirmed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('_row_time_info') WHERE name = 'examiner_confirmed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let (rule, confirmed) = if has_examiner_confirmed {
+        conn.query_row(
+            "SELECT timezone_applied, date_convention, COALESCE(examiner_confirmed, 1) FROM _row_time_info ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    HuntTimeRule { timezone: row.get(0)?, date_convention: row.get(1)?, year: None },
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            },
+        )?
+    } else {
+        let rule = conn.query_row(
+            "SELECT timezone_applied, date_convention FROM _row_time_info ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| Ok(HuntTimeRule { timezone: row.get(0)?, date_convention: row.get(1)?, year: None }),
+        )?;
+        (rule, true)
+    };
+    if !confirmed {
+        return Ok((Some(binding.source_column), HuntTimeRule::default()));
+    }
     Ok((Some(binding.source_column), rule))
 }
 
@@ -1538,7 +1601,7 @@ mod tests {
         }
     }
 
-    fn setup_with_timestamp(values: &[&str]) -> (Connection, Vec<ColumnMeta>) {
+    pub(super) fn setup_with_timestamp(values: &[&str]) -> (Connection, Vec<ColumnMeta>) {
         let conn = Connection::open_in_memory().unwrap();
         let columns = vec![
             ColumnMeta {
@@ -2167,5 +2230,25 @@ mod hunt_time_policy_tests {
         let none = HuntTimePolicy::new(&HuntTimeRule::default()).unwrap();
         assert!(none.resolve("2026-07-01 12:00:00", 1, false, false).is_none());
         assert!(none.resolve("Dec  4 12:00:00", 1, false, true).is_none());
+    }
+
+    #[test]
+    fn auto_fallback_normalization_does_not_override_workspace_hunt_rule() {
+        let (mut conn, columns) = super::tests::setup_with_timestamp(&["2026-07-01 12:00:00"]);
+        normalize_timestamp_column_auto_fallback(&mut conn, &columns, Some("UTC"), Some("month_first")).unwrap();
+        let (col, stored) = validated_hunt_time_rule(&conn, &columns).unwrap();
+        assert_eq!(col.as_deref(), Some("timegenerated"));
+        assert!(stored.timezone.is_none());
+        assert!(stored.date_convention.is_none());
+
+        let workspace = HuntTimeRule { timezone: Some("Europe/Berlin".into()), date_convention: Some("day_first".into()), year: None };
+        let effective = stored.overlay(&workspace);
+        assert_eq!(effective.timezone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(effective.date_convention.as_deref(), Some("day_first"));
+
+        normalize_timestamp_column_with_options(&mut conn, &columns, Some("America/New_York"), Some("month_first")).unwrap();
+        let (_, confirmed) = validated_hunt_time_rule(&conn, &columns).unwrap();
+        assert_eq!(confirmed.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(confirmed.overlay(&workspace).timezone.as_deref(), Some("America/New_York"));
     }
 }

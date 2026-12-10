@@ -2538,3 +2538,73 @@ test("typed hunt uses backend session and exports that exact session", async () 
   assert.equal(exports.length,1);
   assert.equal(exports[0].sessionId,"session_test");
 });
+
+test("unified grid paginates hunt session, add buttons removed, and full case export uses hunted session", async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "..", "index.html"), "utf8");
+  assert.equal(html.includes("correlation-add-folder-btn"), false);
+  assert.equal(html.includes("correlation-add-file-btn"), false);
+
+  const pageCalls = [];
+  const prepareCalls = [];
+  const sessionExports = [];
+  const app = bootApp({
+    commandHandlers: {
+      prepare_unified_timeline_query: async (args) => {
+        prepareCalls.push(args);
+        return {
+          sessionId: `session_${prepareCalls.length}`,
+          totalMatches: 1200,
+          undatedMatches: 0,
+          totalSources: 1,
+          successfulSources: 1,
+          coverageStatus: "complete",
+          sourceErrors: [],
+          indicatorResults: [],
+        };
+      },
+      query_unified_timeline_page: async (args) => {
+        pageCalls.push(args);
+        return {
+          sessionId: args.sessionId,
+          page: args.page,
+          totalCount: 1200,
+          events: [{ fileName: "auth.log", path: "C:\\logs\\auth.log", rowNum: args.page, epochMs: 1700000000000, utcText: "2026-11-23T10:00:00Z", rawFields: {} }],
+          hasMore: args.page * args.pageSize < 1200,
+          coverageStatus: "complete",
+        };
+      },
+      "plugin:dialog|save": async () => "C:\\exports\\full_case_hunted.xlsx",
+      export_unified_timeline_session_xlsx: async (args) => {
+        sessionExports.push(args);
+        return { totalExported: 1200, destPath: args.destPath };
+      },
+    },
+  });
+  await loadFixture(app);
+
+  // Run hunt and open page 1 in Unified Grid
+  await app.debug.runCrossBatchSearchForTest();
+  app.document.getElementById("batch-view-all-unified-btn").dispatchEvent({ type: "click" });
+  await settleFrontend();
+
+  assert.equal(pageCalls.at(-1).page, 1);
+  assert.equal(pageCalls.at(-1).pageSize, 500);
+  assert.equal(app.document.getElementById("unified-hunt-page-label").textContent, "Page 1 of 3");
+  assert.equal(app.document.getElementById("unified-hunt-next-btn").disabled, false);
+
+  // Page to next directly inside Unified Grid
+  app.document.getElementById("unified-hunt-next-btn").dispatchEvent({ type: "click" });
+  await settleFrontend();
+  assert.equal(pageCalls.at(-1).page, 2);
+  assert.equal(app.document.getElementById("unified-hunt-page-label").textContent, "Page 2 of 3");
+
+  // Changing a hunt input marks session dirty so Export Full Case (.xlsx) rebuilds with the new filter
+  const tzField = app.document.getElementById("hunt-source-timezone");
+  tzField.value = "America/New_York";
+  tzField.dispatchEvent({ type: "change" });
+  await app.debug.exportBatchForensicWorkbookForTest();
+  assert.equal(prepareCalls.length, 2);
+  assert.equal(prepareCalls[1].spec.timeRule.timezone, "America/New_York");
+  assert.equal(sessionExports.length, 1);
+  assert.equal(sessionExports[0].sessionId, "session_2");
+});

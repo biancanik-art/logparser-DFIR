@@ -1102,14 +1102,30 @@ struct StringRun {
 impl StringRun {
     fn new(encoding: &'static str) -> Self { Self { data: Vec::new(), start: 0, encoding } }
     fn emit(&mut self, tx: &std::sync::mpsc::SyncSender<RecordResult>) -> bool {
-        if self.data.len() < 4 { self.data.clear(); return true; }
-        let raw = String::from_utf8_lossy(&self.data).into_owned();
+        let lead = self.data.iter().take_while(|&&b| b == b' ').count();
+        let tail = self.data.iter().rev().take_while(|&&b| b == b' ').count();
+        if lead + tail >= self.data.len() {
+            self.data.clear();
+            return true;
+        }
+        let slice = &self.data[lead..self.data.len() - tail];
+        if slice.len() < 6 {
+            self.data.clear();
+            return true;
+        }
+        let raw = String::from_utf8_lossy(slice).into_owned();
+        if !is_meaningful_binary_string(&raw) {
+            self.data.clear();
+            return true;
+        }
+        let stride: u64 = if self.encoding == "ASCII" { 1 } else { 2 };
+        let offset = self.start + (lead as u64) * stride;
         let fields = HashMap::from([
             ("message".into(), raw.clone()),
             ("artifact_kind".into(), "extracted_binary_string".into()),
             ("norm_log_source".into(), "binary_strings".into()),
             ("string_encoding".into(), self.encoding.into()),
-            ("byte_offset".into(), self.start.to_string()),
+            ("byte_offset".into(), offset.to_string()),
             ("stamp_status".into(), "unresolved_binary_string".into()),
         ]);
         self.data.clear();
@@ -1133,6 +1149,306 @@ impl StringRun {
     }
 }
 fn printable(b: u8) -> Option<u8> { (b >= 0x20 && b <= 0x7e).then_some(b) }
+
+fn contains_ipv4_quad(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+            let mut j = i;
+            let mut octets = 0usize;
+            loop {
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() && j - start < 3 {
+                    j += 1;
+                }
+                if j == start {
+                    break;
+                }
+                let Ok(num) = std::str::from_utf8(&bytes[start..j]).unwrap_or("").parse::<u16>() else {
+                    break;
+                };
+                if num > 255 {
+                    break;
+                }
+                octets += 1;
+                if octets == 4 {
+                    if j == bytes.len() || !bytes[j].is_ascii_digit() {
+                        return true;
+                    }
+                    break;
+                }
+                if j < bytes.len() && bytes[j] == b'.' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_valid_printf_percent(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"%") {
+        return false;
+    }
+    let mut matched = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        if idx == 0 || !matches!(bytes[idx - 1], b'_' | b'=' | b'/' | b':' | b'-') {
+            return false;
+        }
+        let rest = &bytes[idx + 1..];
+        let mut pos = 0;
+        while pos < rest.len() && (rest[pos].is_ascii_digit() || rest[pos] == b'.') {
+            pos += 1;
+        }
+        let ok = if rest[pos..].starts_with(b"ll") || rest[pos..].starts_with(b"zu") {
+            let k = pos + 2;
+            k <= rest.len()
+                && if rest[pos..].starts_with(b"zu") {
+                    true
+                } else {
+                    k < rest.len() && matches!(rest[k], b'd' | b'u' | b'x' | b'X')
+                }
+        } else if pos < rest.len() && rest[pos] == b'l' {
+            pos + 1 < rest.len() && matches!(rest[pos + 1], b'd' | b'u' | b'x' | b'X')
+        } else {
+            pos < rest.len() && matches!(rest[pos], b'd' | b's' | b'u' | b'x' | b'X' | b'o' | b'f' | b'c')
+        };
+        if !ok {
+            return false;
+        }
+        matched = true;
+    }
+    matched
+}
+
+/// Filter high-entropy random compressed/opcode byte collisions out of extracted binary strings
+/// while preserving meaningful ELF symbols, paths, URLs, IPs, GPG UIDs, and embedded IOCs.
+pub(crate) fn is_meaningful_binary_string(raw: &str) -> bool {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len < 6 {
+        return false;
+    }
+
+    let mut seen = [0u64; 2];
+    for &b in bytes {
+        let idx = (b as usize).min(127);
+        seen[idx / 64] |= 1u64 << (idx % 64);
+    }
+    if seen[0].count_ones() + seen[1].count_ones() < 3 {
+        return false;
+    }
+
+    if len >= 10 && s.contains("://") {
+        let bad = bytes.iter().any(|&b| b < 0x20 || b >= 0x7f || b"^`{}|\\\"<>".contains(&b));
+        if !bad {
+            return true;
+        }
+    }
+    if contains_ipv4_quad(bytes) {
+        let weird = bytes.iter().any(|b| b"!#$%&'()*+;<=>?[\\]^`{|}~".contains(b));
+        if !weird {
+            return true;
+        }
+    }
+
+    if !bytes.contains(&b' ') {
+        for &b in bytes {
+            if !(b.is_ascii_alphanumeric() || b"_.-/:=@,%".contains(&b)) {
+                return false;
+            }
+        }
+        if let Some(at) = bytes.iter().position(|&b| b == b'@') {
+            if at == 0 || at + 1 >= len || bytes[at + 1..].contains(&b'@') {
+                return false;
+            }
+            let domain = &bytes[at + 1..];
+            if !domain.contains(&b'.') || domain.iter().filter(|b| b.is_ascii_alphanumeric()).count() < 3 {
+                return false;
+            }
+        }
+        if bytes.contains(&b'%') && !has_valid_printf_percent(bytes) {
+            return false;
+        }
+        if bytes.contains(&b',') {
+            if len < 12 {
+                return false;
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b',' && (i == 0 || i + 1 == len || !bytes[i - 1].is_ascii_alphanumeric() || !bytes[i + 1].is_ascii_alphanumeric()) {
+                    return false;
+                }
+            }
+        }
+        if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
+            if eq == 0 {
+                return false;
+            }
+            let left = &bytes[..eq];
+            let right = &bytes[eq + 1..];
+            if right.is_empty() {
+                if !(left.len() >= 4 && left.iter().all(|&b| b.is_ascii_uppercase() || b == b'_')) {
+                    return false;
+                }
+            } else if len < 10 && (left.len() < 3 || right.len() < 2 || left[0].is_ascii_digit() || right[0] == b'_') {
+                return false;
+            }
+        }
+        if bytes.contains(&b':') && !bytes.starts_with(b"/") && !s.contains("://") && len < 10 {
+            return false;
+        }
+
+        let slash_count = bytes.iter().filter(|&&b| b == b'/').count();
+        let is_abs_path = bytes.starts_with(b"/") && len >= 6 && bytes[1].is_ascii_lowercase() && (slash_count >= 2 || len >= 10);
+        let is_dot_section = bytes.starts_with(b".")
+            && len >= 5
+            && bytes[1].is_ascii_lowercase()
+            && bytes[1..].iter().all(|&b| b.is_ascii_lowercase() || b"0123456789._-".contains(&b));
+
+        if len < 10 && !is_abs_path && !is_dot_section {
+            if matches!(bytes[len - 1], b'-' | b'.') {
+                return false;
+            }
+            let mut prev_cls = 0u8;
+            let mut trans = 0usize;
+            let mut has_lower = false;
+            let mut has_upper = false;
+            let mut has_digit = false;
+            let mut seen_digit = false;
+            let mut alpha_after_digit = false;
+            for &b in bytes {
+                let cls = if b.is_ascii_uppercase() {
+                    has_upper = true;
+                    if seen_digit {
+                        alpha_after_digit = true;
+                    }
+                    1
+                } else if b.is_ascii_lowercase() {
+                    has_lower = true;
+                    if seen_digit {
+                        alpha_after_digit = true;
+                    }
+                    2
+                } else if b.is_ascii_digit() {
+                    has_digit = true;
+                    seen_digit = true;
+                    3
+                } else {
+                    0
+                };
+                if cls != 0 {
+                    if prev_cls != 0 && cls != prev_cls {
+                        trans += 1;
+                    }
+                    prev_cls = cls;
+                }
+            }
+            if prev_cls == 0 || trans > 2 {
+                return false;
+            }
+            if has_lower && has_upper && has_digit {
+                return false;
+            }
+            if has_lower && has_upper {
+                let mut trimmed = bytes;
+                while trimmed.starts_with(b"_") {
+                    trimmed = &trimmed[1..];
+                }
+                if !(trimmed.len() >= 4
+                    && trimmed[0].is_ascii_uppercase()
+                    && trimmed[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+                {
+                    return false;
+                }
+            }
+            if has_digit && (has_lower || has_upper) && !bytes.contains(&b'_') {
+                if alpha_after_digit || bytes.contains(&b'-') || bytes.contains(&b'/') {
+                    return false;
+                }
+            }
+            if let Some(dot) = bytes.iter().position(|&b| b == b'.') {
+                let base = &bytes[..dot];
+                let ext = &bytes[dot + 1..];
+                if ext.len() == 1 && !base.iter().any(|&b| b"aeiouyAEIOUY".contains(&b)) {
+                    return false;
+                }
+            }
+        }
+
+        if matches!(bytes[0], b'-' | b'/') && !is_abs_path && !bytes.starts_with(b"--") && len < 12 {
+            return false;
+        }
+
+        let ident_like = bytes.iter().filter(|&&b| b.is_ascii_alphanumeric() || b == b'_').count();
+        let min_pct = if is_abs_path || bytes.starts_with(b"./") { 50 } else { 60 };
+        ident_like * 100 >= len * min_pct
+    } else {
+        let tokens: Vec<&[u8]> = bytes.split(|&b| b == b' ').filter(|t| !t.is_empty()).collect();
+        if tokens.len() < 2 {
+            return false;
+        }
+        let non_space_len: usize = tokens.iter().map(|t| t.len()).sum();
+        let compact_len = non_space_len + tokens.len() - 1;
+        if compact_len < 8 {
+            return false;
+        }
+        let weird_count: usize = tokens
+            .iter()
+            .flat_map(|t| t.iter())
+            .filter(|b| b"#$&'*+;?@\\^`{|}~".contains(b))
+            .count();
+        if weird_count > 1 || weird_count * 10 > compact_len {
+            return false;
+        }
+        let mut has_clean_word = false;
+        let mut word_like_tokens = 0usize;
+        for t in &tokens {
+            let mut lower_run = 0usize;
+            let mut upper_run = 0usize;
+            let mut clean_chars = 0usize;
+            for &b in *t {
+                if b.is_ascii_lowercase() {
+                    lower_run += 1;
+                    upper_run = 0;
+                    if lower_run >= 3 {
+                        has_clean_word = true;
+                    }
+                } else if b.is_ascii_uppercase() {
+                    upper_run += 1;
+                    lower_run = 0;
+                    if upper_run >= 4 {
+                        has_clean_word = true;
+                    }
+                } else {
+                    lower_run = 0;
+                    upper_run = 0;
+                }
+                if b.is_ascii_alphanumeric() || b"_./:-".contains(&b) {
+                    clean_chars += 1;
+                }
+            }
+            if clean_chars >= 2 {
+                word_like_tokens += 1;
+            }
+        }
+        if !has_clean_word || word_like_tokens < 2 {
+            return false;
+        }
+        let ident_like: usize = tokens
+            .iter()
+            .flat_map(|t| t.iter())
+            .filter(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+            .count();
+        ident_like * 100 >= non_space_len * 60
+    }
+}
 impl BinaryStringStream {
     fn new(path: &Path) -> Result<Self> {
         // The reader is created inside the worker, so Box<dyn Read> need not be Send.
@@ -1771,16 +2087,16 @@ fn try_parse_leading_iso_or_split_timestamp<'a>(
     line: &'a str,
     ctx: &LogStreamContext,
 ) -> Option<(Option<String>, String, Option<i32>, &'a str)> {
-    // Matches `YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|[+-]HH:?MM)?` before splitting on whitespace,
-    // preventing `HH:MM:SS` from leaking into hostname/user columns.
+    // Matches `YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|[+-]HH:?MM| UTC| GMT)?` and `YYYY/MM/DD ...`
+    // before splitting on whitespace, preventing `HH:MM:SS` from leaking into hostname/user columns.
     let bytes = line.as_bytes();
     if bytes.len() < 19 {
         return None;
     }
+    let sep_ok = (bytes[4] == b'-' && bytes[7] == b'-') || (bytes[4] == b'/' && bytes[7] == b'/');
     let is_date = bytes[0..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[4] == b'-'
+        && sep_ok
         && bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        && bytes[7] == b'-'
         && bytes[8..10].iter().all(|b| b.is_ascii_digit())
         && (bytes[10] == b'T' || bytes[10] == b' ')
         && bytes[11..13].iter().all(|b| b.is_ascii_digit())
@@ -1792,38 +2108,41 @@ fn try_parse_leading_iso_or_split_timestamp<'a>(
         return None;
     }
 
-    let mut end = 19;
+    let mut ts_end = 19;
     // Optional fractional seconds (`.` or `,`)
-    if end < bytes.len() && (bytes[end] == b'.' || bytes[end] == b',') {
-        let frac_start = end + 1;
+    if ts_end < bytes.len() && (bytes[ts_end] == b'.' || bytes[ts_end] == b',') {
+        let frac_start = ts_end + 1;
         let mut f_end = frac_start;
         while f_end < bytes.len() && bytes[f_end].is_ascii_digit() {
             f_end += 1;
         }
         if f_end > frac_start {
-            end = f_end;
+            ts_end = f_end;
         }
     }
-    // Optional `Z` or `[+-]HH:MM` / `[+-]HHMM`
+    let mut token_end = ts_end;
+    // Optional `Z`, `[+-]HH:MM`, `[+-]HHMM`, or trailing ` UTC` / ` GMT` (e.g. PostgreSQL logs)
     let mut explicit_offset = None;
-    if end < bytes.len() && (bytes[end] == b'Z' || bytes[end] == b'z') {
-        end += 1;
+    let mut rfc_end = ts_end;
+    if token_end < bytes.len() && (bytes[token_end] == b'Z' || bytes[token_end] == b'z') {
+        token_end += 1;
+        rfc_end = token_end;
         explicit_offset = Some(0);
-    } else if end + 5 <= bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
-        let sign = if bytes[end] == b'+' { 1 } else { -1 };
-        let oh = std::str::from_utf8(&bytes[end + 1..end + 3])
+    } else if token_end + 5 <= bytes.len() && (bytes[token_end] == b'+' || bytes[token_end] == b'-') {
+        let sign = if bytes[token_end] == b'+' { 1 } else { -1 };
+        let oh = std::str::from_utf8(&bytes[token_end + 1..token_end + 3])
             .ok()
             .and_then(|s| s.parse::<i32>().ok());
-        let (om, adv) = if end + 6 <= bytes.len() && bytes[end + 3] == b':' {
+        let (om, adv) = if token_end + 6 <= bytes.len() && bytes[token_end + 3] == b':' {
             (
-                std::str::from_utf8(&bytes[end + 4..end + 6])
+                std::str::from_utf8(&bytes[token_end + 4..token_end + 6])
                     .ok()
                     .and_then(|s| s.parse::<i32>().ok()),
                 6,
             )
         } else {
             (
-                std::str::from_utf8(&bytes[end + 3..end + 5])
+                std::str::from_utf8(&bytes[token_end + 3..token_end + 5])
                     .ok()
                     .and_then(|s| s.parse::<i32>().ok()),
                 5,
@@ -1832,42 +2151,123 @@ fn try_parse_leading_iso_or_split_timestamp<'a>(
         if let (Some(h), Some(m)) = (oh, om) {
             if h <= 23 && m <= 59 {
                 explicit_offset = Some(sign * (h * 3600 + m * 60));
-                end += adv;
+                token_end += adv;
+                rfc_end = token_end;
+            }
+        }
+    } else if token_end < bytes.len() && bytes[token_end] == b' ' {
+        let rem = &line[token_end..];
+        let trimmed_rem = rem.trim_start_matches(' ');
+        if trimmed_rem.len() >= 3 {
+            let zone_tok = &trimmed_rem[..3];
+            if zone_tok.eq_ignore_ascii_case("UTC") || zone_tok.eq_ignore_ascii_case("GMT") {
+                let after_zone = trimmed_rem.as_bytes().get(3).copied();
+                if after_zone.is_none()
+                    || after_zone.is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'[' | b',' | b';'))
+                {
+                    explicit_offset = Some(0);
+                    token_end = line.len() - trimmed_rem.len() + 3;
+                }
             }
         }
     }
 
-    let ts_raw = line[..end].replace(',', ".");
-    let rest = line[end..].trim_start();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&ts_raw) {
-        return Some((
-            Some(dt.with_timezone(&Utc).to_rfc3339()),
-            line[..end].to_string(),
-            Some(dt.offset().local_minus_utc()),
-            rest,
-        ));
+    let original = line[..token_end].to_string();
+    let rest = line[token_end..].trim_start();
+    if rfc_end > ts_end || bytes[4] == b'-' {
+        let rfc_raw = line[..rfc_end].replace(',', ".");
+        let normalized_rfc = if rfc_raw.len() >= 11 && rfc_raw.as_bytes()[10] == b' ' {
+            let mut s = rfc_raw;
+            s.replace_range(10..11, "T");
+            s
+        } else {
+            rfc_raw
+        };
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized_rfc) {
+            return Some((
+                Some(dt.with_timezone(&Utc).to_rfc3339()),
+                original,
+                Some(dt.offset().local_minus_utc()),
+                rest,
+            ));
+        }
     }
-    let normalized_space = if ts_raw.len() >= 11 && ts_raw.as_bytes()[10] == b' ' {
-        let mut s = ts_raw.clone();
-        s.replace_range(10..11, "T");
-        s
-    } else {
-        ts_raw
-    };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized_space) {
-        return Some((
-            Some(dt.with_timezone(&Utc).to_rfc3339()),
-            line[..end].to_string(),
-            Some(dt.offset().local_minus_utc()),
-            rest,
-        ));
+
+    let mut ts_norm = line[..ts_end].replace(',', ".");
+    if ts_norm.as_bytes()[4] == b'/' {
+        ts_norm.replace_range(4..5, "-");
+        ts_norm.replace_range(7..8, "-");
     }
-    let naive_str = &normalized_space[..normalized_space.len().min(29)];
+    if ts_norm.len() >= 11 && ts_norm.as_bytes()[10] == b' ' {
+        ts_norm.replace_range(10..11, "T");
+    }
+    let naive_str = &ts_norm[..ts_norm.len().min(29)];
     let naive = NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S"))
         .ok()?;
     let utc = resolve_local_stamp(naive, ctx, explicit_offset);
-    Some((utc, line[..end].to_string(), explicit_offset, rest))
+    Some((utc, original, explicit_offset, rest))
+}
+
+fn parse_redis_line(
+    line: &str,
+    ctx: &LogStreamContext,
+    fields: &mut HashMap<String, String>,
+) -> bool {
+    let Some((pid_str, after_colon)) = line.split_once(':') else {
+        return false;
+    };
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(after_sig) = after_colon.strip_prefix("signal-handler (") {
+        if let Some((epoch_str, msg)) = after_sig.split_once(')') {
+            if let Ok(sec) = epoch_str.trim().parse::<i64>() {
+                if let Some(dt) = Utc.timestamp_opt(sec, 0).single() {
+                    fields.insert("pid".into(), pid_str.into());
+                    fields.insert("process".into(), "redis-server".into());
+                    fields.insert("original_stamp".into(), epoch_str.trim().into());
+                    fields.insert("timestamp".into(), dt.to_rfc3339());
+                    fields.insert("stamp_status".into(), "recorded_epoch".into());
+                    fields.insert("message".into(), msg.trim_start().into());
+                    fields.insert("norm_platform".into(), "Linux".into());
+                    fields.insert("norm_log_source".into(), "redis".into());
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let mut parts = after_colon.split_whitespace();
+    let Some(role) = parts.next() else { return false; };
+    if !matches!(role, "M" | "S" | "C" | "X") {
+        return false;
+    }
+    let (Some(day), Some(mon), Some(year), Some(hms)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let stamp_text = format!("{day} {mon} {year} {hms}");
+    let Ok(naive) = NaiveDateTime::parse_from_str(&stamp_text, "%d %b %Y %H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(&stamp_text, "%d %b %Y %H:%M:%S")) else {
+        return false;
+    };
+    fields.insert("pid".into(), pid_str.into());
+    fields.insert("process".into(), "redis-server".into());
+    fields.insert("original_stamp".into(), stamp_text);
+    match resolve_local_stamp(naive, ctx, None) {
+        Some(ts) => {
+            fields.insert("timestamp".into(), ts);
+            fields.insert("stamp_status".into(), "host_zone_resolved".into());
+        }
+        None => {
+            fields.insert("stamp_status".into(), "unresolved_local".into());
+        }
+    }
+    let msg: Vec<&str> = parts.collect();
+    fields.insert("message".into(), msg.join(" "));
+    fields.insert("norm_platform".into(), "Linux".into());
+    fields.insert("norm_log_source".into(), "redis".into());
+    true
 }
 
 fn is_log_level_token(tok: &str) -> bool {
@@ -2009,6 +2409,14 @@ fn parse_syslog_line_with_ctx(
 
     // 4. Web server access logs (nginx / apache / tomcat)
     if parse_web_access_line(line, fields) {
+        if let Some(ts) = fields.get("timestamp") {
+            ctx.last_seen_timestamp = Some(ts.clone());
+        }
+        return true;
+    }
+
+    // 4b. Redis logs (`<pid>:<M|S|C|X> DD Mon YYYY HH:MM:SS.mmm ...` or `signal-handler (<epoch>)`)
+    if parse_redis_line(line, ctx, fields) {
         if let Some(ts) = fields.get("timestamp") {
             ctx.last_seen_timestamp = Some(ts.clone());
         }

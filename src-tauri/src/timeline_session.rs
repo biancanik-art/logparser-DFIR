@@ -428,8 +428,9 @@ pub fn prepare_timeline_session_core(
             let n = name.to_ascii_lowercase();
             // Derived diagnostics and collection/import times are not activity times.
             !["original_stamp", "stamp_status", "year_hint", "previous_stamp_hint", "journal_monotonic_us",
-                "raw_evidence", "occurred_at", "ingested_at", "imported_at", "completed_at"].contains(&n.as_str())
+                "source_monotonic_timestamp", "raw_evidence", "occurred_at", "ingested_at", "imported_at", "completed_at"].contains(&n.as_str())
                 && !n.contains("acquisition") && !n.contains("collection_time") && !n.contains("timestamp_status")
+                && !n.contains("monotonic") && !n.ends_with("_format")
         });
         let mut time_coverage = SourceTimeCoverage {
             source_path: target.path.clone(), sheet: sheet_name.clone(), timezone: source_rule.timezone.clone(),
@@ -678,6 +679,9 @@ pub fn prepare_timeline_session_core(
     session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('source_time_coverage', ?1)",
         [serde_json::to_string(&source_time_coverage).map_err(|e| e.to_string())?])
         .map_err(|e| format!("Persist timestamp coverage: {e}"))?;
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('indicator_results', ?1)",
+        [serde_json::to_string(&indicator_results).map_err(|e| e.to_string())?])
+        .map_err(|e| format!("Persist indicator results: {e}"))?;
     let snapshot_id = format!(
         "snap_{:x}",
         SystemTime::now()
@@ -1393,6 +1397,26 @@ pub async fn export_unified_timeline_session_xlsx(
             time_sheet.write_number(r,5,s.dated_matches as f64).map_err(|e| e.to_string())?;
             time_sheet.write_number(r,6,s.unresolved_matches as f64).map_err(|e| e.to_string())?;
             time_sheet.write_string(r,7,s.timestamp_fields.join(", ")).map_err(|e| e.to_string())?;
+        }
+        if let Ok(ind_json) = conn.query_row("SELECT value FROM session_metadata WHERE key='indicator_results'", [], |r| r.get::<_, String>(0)) {
+            if let Ok(ind_results) = serde_json::from_str::<Vec<BatchIndicatorResult>>(&ind_json) {
+                if !ind_results.is_empty() {
+                    let ioc_sheet = workbook.add_worksheet();
+                    ioc_sheet.set_name("IOC SEARCH RESULTS").map_err(|e| e.to_string())?;
+                    let ioc_headers = ["Indicator", "Type", "Total Matching Records", "Matching Files"];
+                    for (i, h) in ioc_headers.iter().enumerate() {
+                        ioc_sheet.write_string_with_format(0, i as u16, *h, &bold_format).map_err(|e| e.to_string())?;
+                    }
+                    for (idx, item) in ind_results.iter().enumerate() {
+                        let r = (idx + 1) as u32;
+                        ioc_sheet.write_string(r, 0, &item.indicator).map_err(|e| e.to_string())?;
+                        ioc_sheet.write_string(r, 1, &item.indicator_type).map_err(|e| e.to_string())?;
+                        ioc_sheet.write_number(r, 2, item.total_matches as f64).map_err(|e| e.to_string())?;
+                        let files_str: String = item.file_hits.iter().map(|f| format!("{} ({})", f.file_name, f.match_count)).collect::<Vec<_>>().join("; ");
+                        ioc_sheet.write_string(r, 3, &files_str).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
         }
         // Save atomically
         workbook

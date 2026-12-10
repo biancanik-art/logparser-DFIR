@@ -329,7 +329,7 @@ fn archive_members_and_binary_offsets_are_preserved() {
     let path = dir.join("binary.dat");
     let mut bytes = vec![0, 1, 2, 0];
     bytes.extend(b"contoso.com");
-    bytes.push(0);
+    bytes.extend([0, 0, 0]);
     for unit in "UTF16_TEST".encode_utf16() { bytes.extend(unit.to_le_bytes()); }
     bytes.extend([0,0]);
     std::fs::write(&path, bytes).unwrap();
@@ -435,4 +435,178 @@ fn systemd_regular_and_compact_entries_are_reconstructed() {
         let utc: String = conn.query_row("SELECT norm_time FROM rows LIMIT 1",[],|r|r.get(0)).unwrap();
         assert!(utc.starts_with("2026-11-30T22:27:50"));
     }
+}
+
+#[test]
+fn threat_enrichment_auto_utc_fallback_is_not_examiner_confirmed() {
+    let dir = temp_dir("intel_fallback_tz");
+    let path = dir.join("local.csv");
+    std::fs::write(&path, "timestamp,user,message\n2026-07-01 12:00:00,alice,login\n").unwrap();
+    let (_conn, res) = import(&path);
+    let db_path = path.with_extension("test.sqlite3");
+
+    let target = log_parser_lib::commands::FileTarget {
+        path: path.to_string_lossy().to_string(),
+        sheet: None,
+        cache_db_path: Some(db_path.to_string_lossy().to_string()),
+    };
+    let _ = log_parser_lib::commands::scan_all_files_intel_matches_internal(
+        vec![target],
+        Some(false),
+        |_| {},
+    )
+    .unwrap();
+
+    let conn = db::open(&db_path).unwrap();
+    let (tz, confirmed): (Option<String>, i64) = conn
+        .query_row(
+            "SELECT timezone_applied, examiner_confirmed FROM _row_time_info ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(tz.as_deref(), Some("UTC"));
+    assert_eq!(confirmed, 0, "auto-UTC fallback must not masquerade as examiner-confirmed");
+
+    let mut mut_conn = db::open(&db_path).unwrap();
+    log_parser_lib::intel::time::normalize_timestamp_column_with_options(
+        &mut mut_conn,
+        &res.columns,
+        Some("Europe/Berlin"),
+        None,
+    )
+    .unwrap();
+    let (tz2, confirmed2): (Option<String>, i64) = mut_conn
+        .query_row(
+            "SELECT timezone_applied, examiner_confirmed FROM _row_time_info ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(tz2.as_deref(), Some("Europe/Berlin"));
+    assert_eq!(confirmed2, 1);
+}
+
+#[test]
+fn postgresql_utc_zabbix_and_redis_timestamps_are_parsed_and_monotonic_excluded() {
+    let dir = temp_dir("pg_zabbix_redis");
+    let etc = dir.join("etc");
+    let var_log = dir.join("var").join("log");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&var_log).unwrap();
+    std::fs::write(etc.join("timezone"), "America/New_York\n").unwrap();
+
+    // 1. PostgreSQL UTC must NOT be shifted to America/New_York (+4h)
+    let pg_path = var_log.join("postgresql.log");
+    std::fs::write(
+        &pg_path,
+        "2026-09-27 12:41:22.829 UTC [665525] LOG:  checkpoint starting: time\n",
+    )
+    .unwrap();
+    let (pg_conn, _) = import(&pg_path);
+    let (pg_ts, pg_status): (String, String) = pg_conn
+        .query_row("SELECT norm_time, stamp_status FROM rows WHERE row_num=1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(pg_ts, "2026-09-27T12:41:22.829Z");
+    assert_eq!(pg_status, "explicit_offset");
+
+    // 2. Zabbix YYYY/MM/DD HH:MM:SS.ffffff resolved via /etc/timezone (America/New_York EDT = -04:00)
+    let zab_path = var_log.join("zabbix_agent2.log");
+    std::fs::write(
+        &zab_path,
+        "2026/09/06 04:00:43.001334 check 'vfs.file.contents' is not supported\n",
+    )
+    .unwrap();
+    let (zab_conn, _) = import(&zab_path);
+    let (zab_ts, zab_status): (String, String) = zab_conn
+        .query_row("SELECT norm_time, stamp_status FROM rows WHERE row_num=1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(zab_ts, "2026-09-06T08:00:43.001334Z");
+    assert_eq!(zab_status, "host_zone_resolved");
+
+    // 3. Redis `<pid>:<role> DD Mon YYYY HH:MM:SS.mmm` and `signal-handler (<epoch>)`
+    let redis_path = var_log.join("redis-server.log");
+    std::fs::write(
+        &redis_path,
+        "9676:M 16 Sep 2026 22:35:46.307 * 1 changes in 900 seconds.\n\
+         340:signal-handler (1795117415) Received SIGTERM scheduling shutdown...\n",
+    )
+    .unwrap();
+    let (red_conn, _) = import(&redis_path);
+    let (r1_ts, r1_st): (String, String) = red_conn
+        .query_row("SELECT norm_time, stamp_status FROM rows WHERE row_num=1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(r1_ts, "2026-09-17T02:35:46.307Z");
+    assert_eq!(r1_st, "host_zone_resolved");
+    let (r2_ts, r2_st): (String, String) = red_conn
+        .query_row("SELECT norm_time, stamp_status FROM rows WHERE row_num=2", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert!(r2_ts.starts_with("2026-11-19T"));
+    assert_eq!(r2_st, "recorded_epoch");
+
+    // 4. source_monotonic_timestamp must NOT pollute compute_case_time_bounds with year 2173
+    let mono_path = var_log.join("mono.jsonl");
+    std::fs::write(
+        &mono_path,
+        "{\"timestamp\":\"2026-11-23T10:00:00Z\",\"source_monotonic_timestamp\":\"6434414327216\"}\n",
+    )
+    .unwrap();
+    let target = log_parser_lib::commands::FileTarget {
+        path: mono_path.to_string_lossy().to_string(),
+        sheet: None,
+        cache_db_path: None,
+    };
+    let bounds = log_parser_lib::intel::analyst::compute_case_time_bounds(&[target]);
+    let expected = chrono::DateTime::parse_from_rfc3339("2026-11-23T10:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(bounds.min_epoch_ms, Some(expected));
+    assert_eq!(bounds.max_epoch_ms, Some(expected));
+}
+
+#[test]
+fn binary_string_filter_drops_compressed_noise_and_keeps_iocs() {
+    let dir = temp_dir("bin_noise_filter");
+    let path = dir.join("blob.bin");
+    let mut bytes = vec![0u8, 1];
+    // Whitespace-padded short junk (" ,^ " -> len 2 after trim) and compressed collisions
+    bytes.extend_from_slice(b" ,^ \x00+ypD\x00/V&C\x00\\A(Wp\x00[]A\\A]A^A_\x000dOWMF\x00oU  evKH6\x00");
+    // Meaningful strings with leading whitespace + ELF symbols, TZ rule, IP, URL, help line
+    let offset_tz = bytes.len() + 2; // 2 leading spaces stripped in byte_offset
+    bytes.extend_from_slice(b"  EST5EDT,M3.2.0,M11.1.0\x00");
+    bytes.extend_from_slice(b"__gmon_start__\x00");
+    bytes.extend_from_slice(b"/lib64/ld-linux-x86-64.so.2\x00");
+    bytes.extend_from_slice(b"198.51.100.42\x00");
+    bytes.extend_from_slice(b"https://c2.contoso.example/payload\x00");
+    bytes.extend_from_slice(b"Ubuntu Archive Automatic Signing Key <ftpmaster@ubuntu.com>\x00");
+    std::fs::write(&path, bytes).unwrap();
+
+    let (conn, result) = import(&path);
+    assert_eq!(result.row_count, 6, "only the 6 meaningful binary strings should remain");
+
+    let tz_offset: String = conn
+        .query_row(
+            "SELECT byte_offset FROM rows WHERE raw_evidence='EST5EDT,M3.2.0,M11.1.0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tz_offset, offset_tz.to_string());
+
+    let noise: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM rows WHERE raw_evidence IN (',^','+ypD','/V&C','\\A(Wp','[]A\\A]A^A_','0dOWMF','oU  evKH6')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(noise, 0);
 }

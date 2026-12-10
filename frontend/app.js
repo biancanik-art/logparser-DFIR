@@ -142,6 +142,11 @@
   const gridReturnUnifiedBtn = document.getElementById("grid-return-unified-btn");
   const gridReturnUnifiedIdx = document.getElementById("grid-return-unified-idx");
   const unifiedQuickNav = document.getElementById("unified-quick-nav");
+  const unifiedHuntPager = document.getElementById("unified-hunt-pager");
+  const unifiedHuntFirstBtn = document.getElementById("unified-hunt-first-btn");
+  const unifiedHuntPrevBtn = document.getElementById("unified-hunt-prev-btn");
+  const unifiedHuntPageLabel = document.getElementById("unified-hunt-page-label");
+  const unifiedHuntNextBtn = document.getElementById("unified-hunt-next-btn");
   const unifiedLastRowBtn = document.getElementById("unified-last-row-btn");
   const unifiedLastRowIdx = document.getElementById("unified-last-row-idx");
   const unifiedJumpInput = document.getElementById("unified-jump-input");
@@ -664,7 +669,7 @@
     timezoneSamples.classList.add("hidden");
     timezonePanel.classList.add("hidden");
     timezoneNormalizeBtn.disabled = false;
-    timezoneNormalizeBtn.textContent = "Use timezone";
+    timezoneNormalizeBtn.textContent = "Normalize active source";
     timezoneUtcBtn.disabled = false;
 
     reportSummaryText.textContent = "";
@@ -2145,16 +2150,45 @@
       openUnifiedRowDetailDrawer(row.getData());
     });
 
-    if (firstPageBtn) firstPageBtn.disabled = true;
-    if (prevPageBtn) prevPageBtn.disabled = true;
-    if (nextPageBtn) nextPageBtn.disabled = true;
-    if (pageSizeSelect) pageSizeSelect.disabled = true;
+    const isHuntSessionGrid = Boolean(activeHuntSession && unifiedCorrelatedLabel.startsWith("Hunted evidence"));
+    if (isHuntSessionGrid) {
+      const totalMatches = Number(activeHuntSession.totalMatches || events.length);
+      const totalPages = Math.max(1, Math.ceil(totalMatches / huntSessionPageSize));
+      const atStart = huntSessionPage <= 1;
+      const atEnd = huntSessionPage >= totalPages;
+      if (firstPageBtn) firstPageBtn.disabled = atStart;
+      if (prevPageBtn) prevPageBtn.disabled = atStart;
+      if (nextPageBtn) nextPageBtn.disabled = atEnd;
+      if (pageSizeSelect) {
+        pageSizeSelect.disabled = false;
+        if (Array.from(pageSizeSelect.options || []).some((o) => Number(o.value) === huntSessionPageSize)) {
+          pageSizeSelect.value = String(huntSessionPageSize);
+        }
+      }
+      if (rowCountLabel) {
+        rowCountLabel.textContent = `${events.length.toLocaleString()} shown (${totalMatches.toLocaleString()} hunted events across ${fileCount} files)`;
+      }
+      if (pageLabel) {
+        pageLabel.textContent = `Page ${huntSessionPage} of ${totalPages}`;
+      }
+      if (unifiedHuntPager) unifiedHuntPager.classList.remove("hidden");
+      if (unifiedHuntFirstBtn) unifiedHuntFirstBtn.disabled = atStart;
+      if (unifiedHuntPrevBtn) unifiedHuntPrevBtn.disabled = atStart;
+      if (unifiedHuntNextBtn) unifiedHuntNextBtn.disabled = atEnd;
+      if (unifiedHuntPageLabel) unifiedHuntPageLabel.textContent = `Page ${huntSessionPage} of ${totalPages}`;
+    } else {
+      if (firstPageBtn) firstPageBtn.disabled = true;
+      if (prevPageBtn) prevPageBtn.disabled = true;
+      if (nextPageBtn) nextPageBtn.disabled = true;
+      if (pageSizeSelect) pageSizeSelect.disabled = true;
+      if (unifiedHuntPager) unifiedHuntPager.classList.add("hidden");
 
-    if (rowCountLabel) {
-      rowCountLabel.textContent = `${events.length.toLocaleString()} correlated events (Unified View across ${fileCount} files)`;
-    }
-    if (pageLabel) {
-      pageLabel.textContent = "All rows displayed";
+      if (rowCountLabel) {
+        rowCountLabel.textContent = `${events.length.toLocaleString()} correlated events (Unified View across ${fileCount} files)`;
+      }
+      if (pageLabel) {
+        pageLabel.textContent = "All rows displayed";
+      }
     }
 
     if (gridReturnUnifiedBtn) {
@@ -3817,7 +3851,7 @@
     dateConventionWrap.classList.toggle("hidden", !needsDateConvention);
     timezoneInput.classList.toggle("hidden", !needsTimezone);
     timezoneUtcBtn.classList.toggle("hidden", !needsTimezone);
-    timezoneNormalizeBtn.textContent = needsTimezone ? "Use timestamp details" : "Use date order";
+    timezoneNormalizeBtn.textContent = needsTimezone ? "Normalize active source" : "Use date order";
     timezonePanel.classList.remove("hidden");
   }
 
@@ -5853,7 +5887,7 @@
         manifestBtn.id = "export-evidence-inventory";
         manifestBtn.className = "btn btn-small";
         manifestBtn.textContent = "Export evidence inventory JSON";
-        const parent = document.getElementById("correlation-add-folder-btn")?.parentElement;
+        const parent = document.querySelector("#tab-correlation .pane-actions") || document.getElementById("correlation-analytics-btn")?.parentElement;
         if (parent) parent.appendChild(manifestBtn);
         manifestBtn.addEventListener("click", async () => {
           try {
@@ -7187,6 +7221,8 @@
   let latestBatchResults = [];
   let activeHuntSession = null;
   let huntSessionPage = 1;
+  let huntSessionPageSize = 500;
+  let huntInputsDirty = false;
   let huntSessionGeneration = 0;
   let lastFolderInventory = null;
   const huntSourceTimeRules = new Map();
@@ -7225,6 +7261,7 @@
 
   function invalidateHuntSession() {
     huntSessionGeneration += 1;
+    huntInputsDirty = false;
     const previous = activeHuntSession;
     activeHuntSession = null;
     latestBatchResults = [];
@@ -7236,22 +7273,24 @@
   async function loadHuntSessionPage(page, openGrid = false) {
     const current = activeHuntSession;
     if (!current) return;
+    const size = huntSessionPageSize || 500;
     const result = await invoke("query_unified_timeline_page", {
-      sessionId: current.sessionId, page, pageSize: 500,
+      sessionId: current.sessionId, page, pageSize: size,
       quickSearch: null, columnFilters: null, sortColumn: null, sortDesc: false,
     });
     if (activeHuntSession !== current) return;
     huntSessionPage = page;
     latestMasterTimelineEvents = result.events || [];
     populateMasterTimelineMachineFilters(latestMasterTimelineEvents);
+    const totalPages = Math.max(1, Math.ceil(result.totalCount / size));
     const pageStatus = document.getElementById("hunt-session-page-status");
-    if (pageStatus) pageStatus.textContent = `Page ${page} of ${Math.max(1, Math.ceil(result.totalCount / 500))} · ${result.totalCount} matching events`;
+    if (pageStatus) pageStatus.textContent = `Page ${page} of ${totalPages} · ${result.totalCount} matching events`;
     const prev = document.getElementById("hunt-session-prev");
     const next = document.getElementById("hunt-session-next");
     if (prev) prev.disabled = page <= 1;
     if (next) next.disabled = !result.hasMore;
     if (openGrid && latestMasterTimelineEvents.length) {
-      await renderUnifiedCorrelatedGrid(latestMasterTimelineEvents, `Hunted evidence — page ${page} (undated records last)`);
+      await renderUnifiedCorrelatedGrid(latestMasterTimelineEvents, `Hunted evidence — page ${page} of ${totalPages} (undated records last)`);
     }
   }
 
@@ -7334,11 +7373,12 @@
     summary.textContent = latestBatchResults.map(r => `${r.indicator} — ${r.totalMatches} matching records (includes unresolved dates)`).join("\n");
     crossSearchResults.appendChild(summary);
     const pageStatus = document.getElementById("hunt-session-page-status");
-    if (pageStatus) pageStatus.textContent = `Page 1 of ${Math.max(1, Math.ceil(built.totalMatches / 500))}`;
+    const totalPages = Math.max(1, Math.ceil(built.totalMatches / (huntSessionPageSize || 500)));
+    if (pageStatus) pageStatus.textContent = `Page 1 of ${totalPages}`;
     const prev = document.getElementById("hunt-session-prev");
     const next = document.getElementById("hunt-session-next");
     if (prev) prev.disabled = true;
-    if (next) next.disabled = built.totalMatches <= 500;
+    if (next) next.disabled = built.totalMatches <= (huntSessionPageSize || 500);
     if (huntingExportTimelineBtn) huntingExportTimelineBtn.disabled = false;
     if (huntingExportIocsBtn) huntingExportIocsBtn.disabled = !latestBatchResults.length;
     if (crossBatchExportBtn) crossBatchExportBtn.disabled = false;
@@ -7903,10 +7943,13 @@
       const toVal = toInput ? toInput.value.trim() : "";
       const rawBatchInput = crossBatchInput ? crossBatchInput.value.trim() : "";
 
-      // If examiner entered a time window or hunting IOCs and hasn't searched yet,
-      // run the cross-batch hunt so latestMasterTimelineEvents is ready:
-      if ((!latestMasterTimelineEvents || latestMasterTimelineEvents.length === 0) && (fromVal || toVal || rawBatchInput)) {
-        showProgress("Correlating Master Timeline for active timeframe/indicators before export...", 0.3);
+      // Ensure Export Full Case (.xlsx) builds the master timeline from the latest
+      // hunted parameters rather than stale session or legacy fallback paths.
+      const needsSessionRun =
+        huntInputsDirty ||
+        (!activeHuntSession && loadedFiles.length > 0 && (!latestMasterTimelineEvents || latestMasterTimelineEvents.length === 0));
+      if (needsSessionRun || ((!latestMasterTimelineEvents || latestMasterTimelineEvents.length === 0) && (fromVal || toVal || rawBatchInput))) {
+        showProgress("Building Master Timeline from hunted case before export...", 0.3);
         await runCrossBatchSearch();
       }
 
@@ -9255,19 +9298,7 @@
     });
   }
 
-  const correlationAddFolderBtn = document.getElementById("correlation-add-folder-btn");
-  if (correlationAddFolderBtn) {
-    correlationAddFolderBtn.addEventListener("click", () => {
-      pickAndOpenFolder().catch((err) => alert(`Error: ${err}`));
-    });
-  }
-
-  const correlationAddFileBtn = document.getElementById("correlation-add-file-btn");
-  if (correlationAddFileBtn) {
-    correlationAddFileBtn.addEventListener("click", () => {
-      pickAndOpenFile().catch((err) => alert(`Error: ${err}`));
-    });
-  }
+  // Hunt toolbar add-folder/add-file buttons were removed; top toolbar provides Open File / Open Folder.
 
   openFileBtn.addEventListener("click", () => {
     pickAndOpenFile().catch((err) => alert(`Error: ${err}`));
@@ -9874,6 +9905,11 @@
 
   if (firstPageBtn) {
     firstPageBtn.addEventListener("click", () => {
+      if (isUnifiedCorrelatedMode && activeHuntSession) {
+        if (huntSessionPage <= 1) return;
+        loadHuntSessionPage(1, true).catch((e) => alert(String(e)));
+        return;
+      }
       if (sheetLoadInFlight || tableTransitionInFlight()) return;
       if (cursorStack.length === 0) return;
       spec.cursor = null;
@@ -9884,6 +9920,11 @@
   }
 
   prevPageBtn.addEventListener("click", () => {
+    if (isUnifiedCorrelatedMode && activeHuntSession) {
+      if (huntSessionPage <= 1) return;
+      loadHuntSessionPage(Math.max(1, huntSessionPage - 1), true).catch((e) => alert(String(e)));
+      return;
+    }
     if (sheetLoadInFlight || tableTransitionInFlight()) return;
     if (cursorStack.length === 0) return;
     spec.cursor = cursorStack.pop();
@@ -9892,6 +9933,12 @@
   });
 
   nextPageBtn.addEventListener("click", () => {
+    if (isUnifiedCorrelatedMode && activeHuntSession) {
+      const totalPages = Math.max(1, Math.ceil((activeHuntSession.totalMatches || 0) / (huntSessionPageSize || 500)));
+      if (huntSessionPage >= totalPages) return;
+      loadHuntSessionPage(huntSessionPage + 1, true).catch((e) => alert(String(e)));
+      return;
+    }
     if (sheetLoadInFlight || tableTransitionInFlight()) return;
     if (!hasMore) return;
     cursorStack.push(spec.cursor);
@@ -9902,13 +9949,45 @@
 
   if (pageSizeSelect) {
     pageSizeSelect.addEventListener("change", () => {
-      if (sheetLoadInFlight || tableTransitionInFlight()) return;
       const newSize = parseInt(pageSizeSelect.value, 10);
-      if (!newSize || newSize === pageSize) return;
+      if (!newSize) return;
+      if (isUnifiedCorrelatedMode && activeHuntSession) {
+        if (newSize === huntSessionPageSize) return;
+        huntSessionPageSize = newSize;
+        loadHuntSessionPage(1, true).catch((e) => alert(String(e)));
+        return;
+      }
+      if (sheetLoadInFlight || tableTransitionInFlight()) return;
+      if (newSize === pageSize) return;
       pageSize = newSize;
       spec.limit = pageSize;
       resetPagination();
       refreshData();
+    });
+  }
+
+  if (unifiedHuntFirstBtn) {
+    unifiedHuntFirstBtn.addEventListener("click", () => {
+      if (isUnifiedCorrelatedMode && activeHuntSession && huntSessionPage > 1) {
+        loadHuntSessionPage(1, true).catch((e) => alert(String(e)));
+      }
+    });
+  }
+  if (unifiedHuntPrevBtn) {
+    unifiedHuntPrevBtn.addEventListener("click", () => {
+      if (isUnifiedCorrelatedMode && activeHuntSession && huntSessionPage > 1) {
+        loadHuntSessionPage(Math.max(1, huntSessionPage - 1), true).catch((e) => alert(String(e)));
+      }
+    });
+  }
+  if (unifiedHuntNextBtn) {
+    unifiedHuntNextBtn.addEventListener("click", () => {
+      if (isUnifiedCorrelatedMode && activeHuntSession) {
+        const totalPages = Math.max(1, Math.ceil((activeHuntSession.totalMatches || 0) / (huntSessionPageSize || 500)));
+        if (huntSessionPage < totalPages) {
+          loadHuntSessionPage(huntSessionPage + 1, true).catch((e) => alert(String(e)));
+        }
+      }
     });
   }
 
@@ -13780,10 +13859,26 @@ If the command is benign or standard administrative activity, state that clearly
     if (fromInput) fromInput.addEventListener("keydown", triggerHuntOnEnter);
     if (toInput) toInput.addEventListener("keydown", triggerHuntOnEnter);
 
+    const markDirty = () => { if (activeHuntSession) huntInputsDirty = true; };
+    [
+      fromInput,
+      toInput,
+      document.getElementById("hunt-source-timezone"),
+      document.getElementById("hunt-source-date-order"),
+      document.getElementById("hunt-source-year"),
+      document.getElementById("hunt-any-timestamp"),
+      document.getElementById("hunting-hide-noise-chk"),
+      document.getElementById("hunting-include-atime-chk"),
+      document.getElementById("hunting-fse-high-risk-chk"),
+      crossBatchInput,
+    ].forEach((el) => {
+      if (el) el.addEventListener("change", markDirty);
+    });
     if (presetClear) {
       presetClear.addEventListener("click", () => {
         if (fromInput) fromInput.value = "";
         if (toInput) toInput.value = "";
+        markDirty();
       });
     }
 
@@ -13796,6 +13891,7 @@ If the command is benign or standard administrative activity, state that clearly
         if (bounds && bounds.min && bounds.max) {
           if (fromInput) fromInput.value = formatEpochToUtcText(bounds.min);
           if (toInput) toInput.value = formatEpochToUtcText(bounds.max);
+          markDirty();
         }
       });
     }
@@ -13809,6 +13905,7 @@ If the command is benign or standard administrative activity, state that clearly
         if (bounds && bounds.max) {
           if (fromInput) fromInput.value = formatEpochToUtcText(bounds.max - 3600 * 1000);
           if (toInput) toInput.value = formatEpochToUtcText(bounds.max);
+          markDirty();
         }
       });
     }
@@ -13822,6 +13919,7 @@ If the command is benign or standard administrative activity, state that clearly
         if (bounds && bounds.max) {
           if (fromInput) fromInput.value = formatEpochToUtcText(bounds.max - 86400 * 1000);
           if (toInput) toInput.value = formatEpochToUtcText(bounds.max);
+          markDirty();
         }
       });
     }

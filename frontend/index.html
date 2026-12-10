@@ -113,6 +113,12 @@
             <div id="grid-active-filter-bar" class="grid-filter-bar hidden">
               <span id="grid-active-filter-label" class="grid-filter-label">Filtered</span>
               <div id="unified-quick-nav" class="unified-quick-nav hidden">
+                <div id="unified-hunt-pager" class="hidden" style="display:inline-flex;align-items:center;gap:4px;">
+                  <button id="unified-hunt-first-btn" class="btn btn-small" type="button" title="First hunt page">&laquo; First</button>
+                  <button id="unified-hunt-prev-btn" class="btn btn-small" type="button" title="Previous hunt page">&lsaquo; Prev</button>
+                  <span id="unified-hunt-page-label" style="font-size:11.5px;padding:0 4px;">Page 1 of 1</span>
+                  <button id="unified-hunt-next-btn" class="btn btn-small" type="button" title="Next hunt page">Next &rsaquo;</button>
+                </div>
                 <button id="unified-last-row-btn" class="btn btn-small btn-unified-last-row hidden" type="button" title="Scroll directly to last inspected row">🎯 Last Inspected (<span id="unified-last-row-idx">Row #1</span>)</button>
                 <div class="unified-jump-group">
                   <span class="jump-label">Go to #:</span>
@@ -197,10 +203,8 @@
             <span class="offline-badge">Parallel Multi-Log Pivot</span>
           </div>
           <div class="pane-actions">
-            <button id="correlation-add-folder-btn" class="btn btn-small btn-primary" title="Add full folder of evidence files (+ .jsonl.gz)">📂 Add Folder</button>
-            <button id="correlation-add-file-btn" class="btn btn-small" title="Add evidence files">📄 Add Files</button>
             <button id="correlation-analytics-btn" class="btn btn-small" title="View Cloud & JSON Analytics">📊 Cloud &amp; JSON Analytics</button>
-            <button id="correlation-forensic-export-btn" class="btn btn-small" title="Export all case rows across all loaded files concatenated into a Master Forensic Workbook (.xlsx)">🌐 Full Case Workbook (.xlsx)</button>
+            <button id="correlation-forensic-export-btn" class="btn btn-small" title="Export hunted Master Timeline across all loaded files (.xlsx)">🌐 Full Case Workbook (.xlsx)</button>
             <button id="correlation-refresh-btn" class="btn btn-small" title="Refresh cross-file analysis">🔄 Refresh</button>
             <button id="correlation-maximize-btn" class="btn btn-small btn-expand-pane" title="Maximize View">⤢ Expand</button>
           </div>

@@ -416,7 +416,7 @@ pub fn ask(
                     ),
                 });
             } else {
-                match time::normalize_timestamp_column_with_options(conn, columns, Some("UTC"), Some("month_first")) {
+                match time::normalize_timestamp_column_auto_fallback(conn, columns, Some("UTC"), Some("month_first")) {
                     Ok(summary) => steps.push(AnalystStep {
                         step: "timeline".to_string(),
                         status: "ran".to_string(),
@@ -1975,7 +1975,17 @@ fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
         || lower.contains("elapsed")
         || lower.contains("offset")
         || lower.contains("dateformat")
-        || lower.contains("timestamp_format");
+        || lower.contains("timestamp_format")
+        || lower.contains("monotonic")
+        || lower.ends_with("_format")
+        || lower == "original_stamp"
+        || lower == "stamp_status"
+        || lower == "year_hint"
+        || lower == "previous_stamp_hint"
+        || lower == "update_cache"
+        || lower == "validate"
+        || lower.starts_with("allow_change")
+        || lower == "cache_valid_time";
     if is_excluded {
         return false;
     }
@@ -1987,7 +1997,9 @@ fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
         || lower.contains("created")
         || lower.contains("modified")
         || lower.contains("accessed")
-        || lower.contains("change")
+        || lower.contains("lastchange")
+        || lower.contains("last_change")
+        || lower.contains("changed")
         || lower.contains("lastwrite")
         || lower.contains("lastrun")
         || lower.contains("firstrun")
@@ -3668,7 +3680,7 @@ pub fn collect_events_across_files_windowed_with_options(
 
         // If _row_time table doesn't exist or has no rows, try quick timestamp normalization
         if !row_time_available(&conn).unwrap_or(false) {
-            let _ = time::normalize_timestamp_column_with_options(&mut conn, &columns, Some("UTC"), Some("month_first"));
+            let _ = time::normalize_timestamp_column_auto_fallback(&mut conn, &columns, Some("UTC"), Some("month_first"));
         }
 
         if opts.hide_benign_noise {
@@ -4162,7 +4174,7 @@ pub fn multi_file_hunt(
         };
 
         if !row_time_available(&conn).unwrap_or(false) {
-            let _ = time::normalize_timestamp_column_with_options(&mut conn, &columns, Some("UTC"), Some("month_first"));
+            let _ = time::normalize_timestamp_column_auto_fallback(&mut conn, &columns, Some("UTC"), Some("month_first"));
         }
 
         let row_ids = match find_hunt_rows(&conn, &patterns, &columns) {

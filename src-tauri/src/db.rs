@@ -135,7 +135,7 @@ fn cache_key(path: &Path, sheet: &str) -> Result<String> {
         .unwrap_or(0);
 
     let mut hasher = DefaultHasher::new();
-    "cache-v8".hash(&mut hasher);
+    "cache-v10".hash(&mut hasher);
     canonical.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     modified_nanos.hash(&mut hasher);
@@ -516,7 +516,8 @@ pub fn create_row_time_table(conn: &Connection) -> rusqlite::Result<()> {
             row_count INTEGER NOT NULL,
             date_convention TEXT,
             timezone_applied TEXT,
-            completed_at TEXT NOT NULL
+            completed_at TEXT NOT NULL,
+            examiner_confirmed INTEGER NOT NULL DEFAULT 1
          );
          CREATE TABLE IF NOT EXISTS _row_time_operation_control (
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -534,6 +535,20 @@ pub fn create_row_time_table(conn: &Connection) -> rusqlite::Result<()> {
             updated_at TEXT NOT NULL
          );",
     )?;
+
+    let has_examiner_confirmed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('_row_time_info') WHERE name = 'examiner_confirmed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_examiner_confirmed {
+        conn.execute(
+            "ALTER TABLE _row_time_info ADD COLUMN examiner_confirmed INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
 
     // A staged timestamp build keeps its generation-specific index when its table is atomically
     // renamed to `_row_time`. Do not rebuild the same potentially large index under the legacy
