@@ -2159,6 +2159,7 @@ test("targeted hunt passes full UTC day bounds to the backend and exports the ex
   assert.equal(calls[0].spec.toEpoch,Date.parse("2026-11-26T23:59:59.999Z"));
   assert.equal(calls[0].spec.timeRule.timezone,"Europe/Berlin");
   assert.equal(calls[0].spec.matchAnyTimestampField,true);
+  assert.equal(calls[0].spec.includeUndated,false);
   await app.debug.exportHuntedTimelineForTest();
   assert.equal(exports.length,1);
   assert.equal(exports[0].sessionId,"date_only_session");

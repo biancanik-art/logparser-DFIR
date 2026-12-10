@@ -1005,6 +1005,7 @@ fn test_export_multi_file_forensic_workbook_aggregates_all_users_and_searched_io
     let res = log_parser_lib::universal_export::export_multi_file_forensic_workbook(
         &targets,
         Some(&batch_results),
+        None, // Reconstruct from source records.
         &export_xlsx,
         "Examiner A",
     ).unwrap();

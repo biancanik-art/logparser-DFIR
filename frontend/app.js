@@ -7283,7 +7283,7 @@
     showProgress("Building complete case-wide IOC timeline...", 0.4);
     const filterOpts = getTimelineFilterOptions();
     const built = await invoke("prepare_unified_timeline_query", { spec: {
-      targets: files, indicators, fromEpoch, toEpoch, includeUndated: true,
+      targets: files, indicators, fromEpoch, toEpoch, includeUndated: indicators.length > 0 || (fromEpoch == null && toEpoch == null),
       timeRule: getHuntTimeRule(),
       sourceTimeRules: Object.fromEntries(huntSourceTimeRules),
       matchAnyTimestampField: document.getElementById("hunt-any-timestamp")?.checked ?? true,
@@ -7327,7 +7327,7 @@
     if (errorCount) crossSearchResults.appendChild(coverage);
     const timeCoverage = document.createElement("pre");
     timeCoverage.style.whiteSpace = "pre-wrap";
-    timeCoverage.textContent = (built.sourceTimeCoverage || []).map(s => `${s.sourcePath} [${s.sheet || ""}] — default timezone: ${s.timezone || "none"}; dated: ${s.datedMatches}; unresolved: ${s.unresolvedMatches}; timestamp fields: ${(s.timestampFields || []).join(", ")}`).join("\n");
+    timeCoverage.textContent = (built.sourceTimeCoverage || []).map(s => `${s.sourcePath} [${s.sheet || ""}] — default timezone: ${s.timezone || "none"}; dated: ${s.datedMatches}; unresolved retained: ${s.unresolvedMatches}; unresolved excluded: ${s.unresolvedExcluded || 0}; timestamp fields: ${(s.timestampFields || []).join(", ")}`).join("\n");
     crossSearchResults.appendChild(timeCoverage);
     const summary = document.createElement("pre");
     summary.style.whiteSpace = "pre-wrap";

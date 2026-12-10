@@ -141,6 +141,8 @@ pub struct SourceTimeCoverage {
     pub timestamp_fields: Vec<String>,
     pub dated_matches: usize,
     pub unresolved_matches: usize,
+    #[serde(default)]
+    pub unresolved_excluded: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,7 +436,7 @@ pub fn prepare_timeline_session_core(
         let mut time_coverage = SourceTimeCoverage {
             source_path: target.path.clone(), sheet: sheet_name.clone(), timezone: source_rule.timezone.clone(),
             date_convention: source_rule.date_convention.clone(), examiner_year: source_rule.year,
-            timestamp_fields: timestamp_fields.clone(), dated_matches: 0, unresolved_matches: 0,
+            timestamp_fields: timestamp_fields.clone(), dated_matches: 0, unresolved_matches: 0, unresolved_excluded: 0,
         };
 
         let candidate_rows = match find_candidate_rows_complete(&source_conn, &columns, &clean_indicators) {
@@ -559,6 +561,12 @@ pub fn prepare_timeline_session_core(
                         ev.raw_fields.insert("hunt_timestamp_status".into(), "unresolved_or_absent".into());
                     }
                     let epoch = ev.epoch_ms;
+                    // Undated artifacts cannot satisfy a bounded date-only query.
+                    if epoch.is_none() && (!spec.include_undated || (clean_indicators.is_empty()
+                        && (spec.from_epoch.is_some() || spec.to_epoch.is_some()))) {
+                        time_coverage.unresolved_excluded += 1;
+                        continue;
+                    }
                     // If time bounds are requested, evaluate here
                     if let Some(from_ep) = spec.from_epoch {
                         if let Some(ep) = epoch {
@@ -678,6 +686,23 @@ pub fn prepare_timeline_session_core(
     session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('source_time_coverage', ?1)",
         [serde_json::to_string(&source_time_coverage).map_err(|e| e.to_string())?])
         .map_err(|e| format!("Persist timestamp coverage: {e}"))?;
+    let requested = serde_json::json!({
+        "fromEpochMs": spec.from_epoch, "toEpochMs": spec.to_epoch,
+        "indicators": &clean_indicators,
+        "workspaceTimeRule": &spec.time_rule,
+        "sourceTimeRules": &spec.source_time_rules,
+        "matchAnyTimestampField": spec.match_any_timestamp_field,
+        "includeAccessTime": spec.include_access_time,
+        "includeUndatedRequested": spec.include_undated,
+        "includeUndatedEffective": spec.include_undated && (!clean_indicators.is_empty() || (spec.from_epoch.is_none() && spec.to_epoch.is_none())),
+        "hideBenignNoiseRequested": spec.hide_benign_noise,
+        "fseHighRiskOnlyRequested": spec.fse_high_risk_only,
+        "heuristicallyFilteredRows": heuristically_filtered_rows,
+        "sourceCount": total_sources,
+    });
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('hunt_parameters', ?1)",
+        [serde_json::to_string(&requested).map_err(|e| e.to_string())?])
+        .map_err(|e| format!("Persist hunt parameters: {e}"))?;
     let snapshot_id = format!(
         "snap_{:x}",
         SystemTime::now()
@@ -1381,7 +1406,7 @@ pub async fn export_unified_timeline_session_xlsx(
         let time_coverage: Vec<SourceTimeCoverage> = serde_json::from_str(&time_json).map_err(|e| e.to_string())?;
         let time_sheet = workbook.add_worksheet();
         time_sheet.set_name("UTC COVERAGE").map_err(|e| e.to_string())?;
-        let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields"];
+        let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields","Unresolved excluded"];
         for (i,h) in headers.iter().enumerate() { time_sheet.write_string(0,i as u16,*h).map_err(|e| e.to_string())?; }
         for (i,s) in time_coverage.iter().enumerate() {
             let r = (i+1) as u32;
@@ -1393,6 +1418,30 @@ pub async fn export_unified_timeline_session_xlsx(
             time_sheet.write_number(r,5,s.dated_matches as f64).map_err(|e| e.to_string())?;
             time_sheet.write_number(r,6,s.unresolved_matches as f64).map_err(|e| e.to_string())?;
             time_sheet.write_string(r,7,s.timestamp_fields.join(", ")).map_err(|e| e.to_string())?;
+            time_sheet.write_number(r,8,s.unresolved_excluded as f64).map_err(|e| e.to_string())?;
+        }
+        let parameters: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+            "SELECT value FROM session_metadata WHERE key='hunt_parameters'", [], |r| r.get(0)
+        )).map_err(|e| format!("Read hunt parameters: {e}"))?;
+        let parameter_sheet = workbook.add_worksheet();
+        parameter_sheet.set_name("HUNT PARAMETERS").map_err(|e| e.to_string())?;
+        parameter_sheet.write_string(0,0,"Parameter").map_err(|e| e.to_string())?;
+        parameter_sheet.write_string(0,1,"Value (JSON; split into numbered parts where needed)").map_err(|e| e.to_string())?;
+        let mut parameter_row = 1u32;
+        if let Some(json) = parameters {
+            let values: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            for (key, value) in values {
+                let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+                let chars: Vec<char> = text.chars().collect();
+                for (i, chunk) in chars.chunks(12000).enumerate() {
+                    let part: String = chunk.iter().collect();
+                    parameter_sheet.write_string(parameter_row,0,format!("{key} [{}]",i+1)).map_err(|e| e.to_string())?;
+                    parameter_sheet.write_string(parameter_row,1,part).map_err(|e| e.to_string())?;
+                    parameter_row += 1;
+                }
+            }
+        } else {
+            parameter_sheet.write_string(parameter_row,0,"Unavailable for this older session").map_err(|e| e.to_string())?;
         }
         // Save atomically
         workbook
