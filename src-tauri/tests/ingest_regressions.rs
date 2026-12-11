@@ -824,3 +824,155 @@ fn hunt_date_only_bracket_dst_provenance_and_ioc_exports() {
     let ioc_sheet = wb_b.worksheet_range("IOC SEARCH RESULTS").unwrap();
     assert_eq!(ioc_sheet.height(), 3); // header + 2 indicators
 }
+
+#[test]
+fn linux_triage_folder_vs_individual_and_nested_archives() {
+    use bzip2::write::BzEncoder;
+    use log_parser_lib::commands::inventory_evidence;
+    use lzma_rust2::{XzOptions, XzWriter};
+
+    let dir = temp_dir("linux_triage_complete");
+    let logs_dir = dir.join("var").join("log");
+    let hidden_dir = dir.join(".binalyze").join(".hidden");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+
+    let gz_bytes = |text: &[u8]| -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(text).unwrap();
+        enc.finish().unwrap()
+    };
+    let xz_bytes = |text: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = XzWriter::new(&mut out, XzOptions::with_preset(1)).unwrap();
+        w.write_all(text).unwrap();
+        w.finish().unwrap();
+        out
+    };
+    let bz2_bytes = |text: &[u8]| -> Vec<u8> {
+        let mut enc = BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(text).unwrap();
+        enc.finish().unwrap()
+    };
+
+    // 1. Multiple GZIP access logs in the same directory
+    std::fs::write(
+        logs_dir.join("access.log.gz"),
+        gz_bytes(b"198.51.100.10 - - [04/Dec/2026:10:00:00 +0000] \"GET /a0 HTTP/1.1\" 200 1\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        logs_dir.join("access.log.1.gz"),
+        gz_bytes(b"198.51.100.11 - - [04/Dec/2026:10:01:00 +0000] \"GET /a1 HTTP/1.1\" 200 1\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        logs_dir.join("access.log.2.gz"),
+        gz_bytes(b"198.51.100.12 - - [04/Dec/2026:10:02:00 +0000] \"GET /a2 HTTP/1.1\" 200 1\n"),
+    )
+    .unwrap();
+
+    // 2. Multi-member GZIP
+    let mut mm = gz_bytes(b"2026-12-04T10:03:00Z host1 sshd: member1\n");
+    mm.extend(gz_bytes(b"2026-12-04T10:04:00Z host1 sshd: member2\n"));
+    std::fs::write(logs_dir.join("multi.log.gz"), mm).unwrap();
+
+    // 3. Extensionless signature-detected GZIP, XZ, and BZIP2 + extensioned .xz and .bz2
+    std::fs::write(logs_dir.join("sig_gz"), gz_bytes(b"2026-12-04T10:05:00Z host1 sig_gz_hit\n")).unwrap();
+    std::fs::write(logs_dir.join("sig_xz"), xz_bytes(b"2026-12-04T10:06:00Z host1 sig_xz_hit\n")).unwrap();
+    std::fs::write(logs_dir.join("sig_bz2"), bz2_bytes(b"2026-12-04T10:07:00Z host1 sig_bz2_hit\n")).unwrap();
+    std::fs::write(logs_dir.join("audit.log.xz"), xz_bytes(b"2026-12-04T10:08:00Z host1 ext_xz_hit\n")).unwrap();
+    std::fs::write(logs_dir.join("audit.log.bz2"), bz2_bytes(b"2026-12-04T10:09:00Z host1 ext_bz2_hit\n")).unwrap();
+
+    // 4. Hidden directory + extensionless log
+    std::fs::write(hidden_dir.join("syslog"), "2026-12-04T10:10:00Z host1 hidden_syslog_hit\n").unwrap();
+
+    // 5. Plain TAR archive
+    let tar_path = dir.join("plain.tar");
+    {
+        let mut tb = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        let p = b"2026-12-04T10:11:00Z host1 plain_tar_hit\n";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(p.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tb.append_data(&mut hdr, "etc/plain.log", &p[..]).unwrap();
+        tb.finish().unwrap();
+    }
+
+    // 6. TAR.GZ archive
+    let tgz_path = dir.join("bundle.tar.gz");
+    let tgz_bytes = {
+        let mut raw_tar = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut raw_tar);
+            let p1 = b"2026-12-04T10:12:00Z host1 targz_hit\n";
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(p1.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            tb.append_data(&mut h1, "var/log/targz.log", &p1[..]).unwrap();
+            let deep_xz = xz_bytes(b"2026-12-04T10:13:00Z host1 nested_xz_hit\n");
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(deep_xz.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            tb.append_data(&mut h2, "var/log/deep.log.xz", &deep_xz[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        gz_bytes(&raw_tar)
+    };
+    std::fs::write(&tgz_path, &tgz_bytes).unwrap();
+
+    // 7. Nested compressed archive: outer.zip -> inner.tar.gz -> (var/log/targz.log, var/log/deep.log.xz)
+    let nested_zip_path = dir.join("outer.zip");
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&nested_zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("inner.tar.gz", opts).unwrap();
+        zw.write_all(&tgz_bytes).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Verify folder inventory vs individual-file ingestion
+    let inv = inventory_evidence(&dir, usize::MAX);
+    assert_eq!(inv.regular_files_seen, 13);
+    assert_eq!(inv.files.len(), 13);
+    assert!(inv.unsupported_files.is_empty());
+    assert!(inv.scan_errors.is_empty());
+
+    let folder_db_dir = temp_dir("linux_triage_folder_dbs");
+    let indiv_db_dir = temp_dir("linux_triage_indiv_dbs");
+    let mut total_rows = 0i64;
+    let mut nested_member_seen = false;
+
+    for (idx, item) in inv.files.iter().enumerate() {
+        let p = Path::new(&item.path);
+        let sheet = tabular_import::list_sheet_names(p).unwrap().into_iter().next().unwrap();
+        let f_db = folder_db_dir.join(format!("f_{idx}.sqlite3"));
+        let i_db = indiv_db_dir.join(format!("i_{idx}.sqlite3"));
+        let f_res = tabular_import::import_into_db(p, &sheet, &f_db, |_, _| {}).unwrap();
+        let i_res = tabular_import::import_into_db(p, &sheet, &i_db, |_, _| {}).unwrap();
+        assert_eq!(f_res.row_count, i_res.row_count, "folder vs individual row_count mismatch for {}", item.path);
+        assert!(f_res.row_count > 0, "expected rows for {}", item.path);
+        total_rows += f_res.row_count;
+
+        if item.name == "outer.zip" {
+            let conn = db::open(&f_db).unwrap();
+            let hit_count = fts_hits(&conn, "nested_xz_hit");
+            assert_eq!(hit_count, 1, "nested .zip -> .tar.gz -> .log.xz must be searchable");
+            let member: String = conn
+                .query_row(
+                    "SELECT archive_member FROM rows WHERE raw_evidence LIKE '%nested_xz_hit%' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(member, "[0]inner.tar.gz![1]var/log/deep.log.xz");
+            nested_member_seen = true;
+        }
+    }
+    assert!(nested_member_seen);
+    // 3 access gz + 2 multi gz + 5 sig/ext (gz/xz/bz2) + 1 hidden syslog + 1 plain tar + 2 tgz + 2 outer.zip = 16 rows
+    assert_eq!(total_rows, 16);
+}
