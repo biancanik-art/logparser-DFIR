@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - fix/linux-triage-ingest-coverage
+      - gemini/linux-triage-validation
   workflow_dispatch:
 
 permissions:
@@ -55,9 +56,12 @@ jobs:
           key: offline-ai-runtime-${{ matrix.runtime }}-b12080-minilm-53aa5117-be50c362-953f9c0d
       - run: python scripts/fetch_llm_resources.py
       - run: python scripts/fetch_llama_runtime.py --platform ${{ matrix.runtime }}
-      - name: Compile Rust tests (Windows)
+      - name: Compile Rust library tests (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --manifest-path src-tauri/Cargo.toml --tests --lib --no-run
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run
+      - name: Run Rust integration tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test analyst_evaluation_e2e --test fixture_e2e --test ingest_regressions --test universal_dfir_tests --test agent_sentinel_e2e
       - name: Run Rust tests (Linux)
         if: runner.os == 'Linux'
         run: cargo test --manifest-path src-tauri/Cargo.toml --tests --lib
