@@ -135,7 +135,7 @@ fn cache_key(path: &Path, sheet: &str) -> Result<String> {
         .unwrap_or(0);
 
     let mut hasher = DefaultHasher::new();
-    "cache-v11-hunt-bracket-v1".hash(&mut hasher);
+    "cache-v12-v0.3.11".hash(&mut hasher);
     canonical.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     modified_nanos.hash(&mut hasher);

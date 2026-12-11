@@ -105,6 +105,12 @@ Rust + [Tauri v2](https://v2.tauri.app/) · [calamine](https://github.com/tafia/
 Pre-built installers for Windows and macOS (Apple Silicon and Intel) are
 published on the [Releases](../../releases) page.
 
+## Release Notes (v0.3.11)
+
+- **Linux Triage Ingestion & Archive Provenance**: Full recursive inventory (including hidden directories, extensionless files, signature-detected GZIP/XZ/BZIP2, multi-member GZIP, ZIP/TAR/TAR.GZ/nested archives, systemd binary journals, `wtmp`/`btmp`/`utmp`/`lastlog`, SQLite + WAL sidecars, `.bash_history`/`.zsh_history`, auditd, ModSecurity/Apache/Nginx, Redis, Zabbix, PostgreSQL, Salt, SUSE `zypp`, cloud-init, and bounded binary-string extraction).
+- **Forensic UTC Normalization & DST Ambiguity**: Precedence across explicit UTC/offsets/epochs, source overrides, Data Mapping rules, and workspace fallback; sub-millisecond deterministic ordering; preservation of both UTC candidates on ambiguous DST rollbacks; and `AccessTime` inclusion/exclusion enforcement even when mapped as primary timestamp.
+- **Targeted Hunt & Multi-Sheet Export Integrity**: Separate `MASTER TIMELINE`, `UNDATED IOC HITS`, `UNRESOLVED TIMESTAMPS`, `MANIFEST` (with version, build commit `LOGPARSER_GIT_COMMIT`, active filters, and zero double-counting), `SOURCE COVERAGE`, `UTC COVERAGE`, `HUNT PARAMETERS`, and `IOC SEARCH RESULTS`, plus automatic `_complete.csv` companion export when Excel cell/row limits are exceeded. Cache version bumped to `cache-v12-v0.3.11`.
+
 **macOS note:** these builds are not yet code-signed/notarized with an
 Apple Developer ID, so Gatekeeper will refuse to open them with a
 "logparser-DFIR is damaged and should be moved to the Trash" message — the

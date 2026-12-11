@@ -1184,6 +1184,10 @@ fn parse_naive(value: &str, date_convention: Option<DateConvention>) -> Option<N
         "%Y/%m/%d %H:%M",
         "%Y-%m-%d %I:%M %p",
         "%Y/%m/%d %I:%M %p",
+        "%a %b %e %H:%M:%S%.f %Y",
+        "%a %b %e %H:%M:%S %Y",
+        "%d %b %Y %H:%M:%S%.f",
+        "%d %b %Y %H:%M:%S",
     ];
     if let Some(parsed) = DATETIME_FORMATS
         .iter()
@@ -1296,9 +1300,60 @@ pub struct HuntTimePolicy {
 #[serde(rename_all = "camelCase")]
 pub struct HuntResolvedStamp {
     pub epoch_ms: i64,
+    #[serde(default)]
+    pub subsec_nanos: u32,
     pub utc_text: String,
     pub status: String,
     pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HuntResolutionOutcome {
+    Resolved(HuntResolvedStamp),
+    AmbiguousDst {
+        candidates: [String; 2],
+        timezone: String,
+        year_supplied: bool,
+    },
+    NonexistentDst {
+        timezone: String,
+        year_supplied: bool,
+    },
+    UnknownTimezone {
+        year_supplied: bool,
+    },
+    UnknownYear,
+    InvalidTimestamp,
+    MissingTimestamp,
+}
+
+fn is_explicit_utc_literal(value: &str) -> bool {
+    let upper = value.trim().to_ascii_uppercase();
+    upper.ends_with('Z') || upper.ends_with(" UTC") || upper.ends_with(" GMT")
+}
+
+impl TimezoneResolver {
+    fn apply_outcome(&self, naive: NaiveDateTime) -> Result<DateTime<Utc>, HuntResolutionOutcome> {
+        let local_res: LocalResult<DateTime<Utc>> = match self {
+            Self::Fixed { offset, .. } => offset.from_local_datetime(&naive).map(|dt| dt.with_timezone(&Utc)),
+            Self::Iana { timezone, .. } => timezone.from_local_datetime(&naive).map(|dt| dt.with_timezone(&Utc)),
+        };
+        match local_res {
+            LocalResult::Single(dt) => Ok(dt),
+            LocalResult::Ambiguous(a, b) => Err(HuntResolutionOutcome::AmbiguousDst {
+                candidates: [
+                    a.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                    b.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                ],
+                timezone: self.label().to_string(),
+                year_supplied: false,
+            }),
+            LocalResult::None => Err(HuntResolutionOutcome::NonexistentDst {
+                timezone: self.label().to_string(),
+                year_supplied: false,
+            }),
+        }
+    }
 }
 
 impl HuntTimePolicy {
@@ -1314,33 +1369,93 @@ impl HuntTimePolicy {
     }
 
     pub fn resolve(&self, value: &str, row_num: i64, declared_utc: bool, yearless: bool) -> Option<HuntResolvedStamp> {
+        match self.resolve_detailed(value, row_num, declared_utc, yearless, false) {
+            HuntResolutionOutcome::Resolved(stamp) => Some(stamp),
+            _ => None,
+        }
+    }
+
+    pub fn resolve_detailed(
+        &self,
+        value: &str,
+        _row_num: i64,
+        declared_utc: bool,
+        yearless: bool,
+        source_rule_applied: bool,
+    ) -> HuntResolutionOutcome {
+        if value.trim().is_empty() {
+            return HuntResolutionOutcome::MissingTimestamp;
+        }
         let parsed = if yearless {
-            let year = self.year?;
+            let Some(year) = self.year else {
+                return HuntResolutionOutcome::UnknownYear;
+            };
             let expanded = format!("{year} {}", value.trim());
             match NaiveDateTime::parse_from_str(&expanded, "%Y %b %e %H:%M:%S") {
                 Ok(naive) => ParsedTimestamp::Naive(naive),
-                Err(_) => return None,
+                Err(_) => return HuntResolutionOutcome::InvalidTimestamp,
             }
         } else {
             parse_timestamp(value, self.convention)
         };
         let (utc, status, timezone) = match parsed {
-            ParsedTimestamp::Absolute { utc, parse_status } => (utc, parse_status.to_string(), None),
+            ParsedTimestamp::Blank => return HuntResolutionOutcome::MissingTimestamp,
+            ParsedTimestamp::Invalid | ParsedTimestamp::AmbiguousDate => {
+                return HuntResolutionOutcome::InvalidTimestamp
+            }
+            ParsedTimestamp::Absolute { utc, parse_status } => {
+                let detailed_status = if parse_status == "epoch" {
+                    "recorded_epoch".to_string()
+                } else if is_explicit_utc_literal(value) {
+                    "explicit_utc".to_string()
+                } else {
+                    parse_status.to_string()
+                };
+                (utc, detailed_status, None)
+            }
             ParsedTimestamp::Naive(naive) if declared_utc => (
                 DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc),
-                "source_column_declared_utc".to_string(), Some("UTC".into())),
+                "source_column_declared_utc".to_string(),
+                Some("UTC".into()),
+            ),
             ParsedTimestamp::Naive(naive) => {
-                let resolver = self.resolver.as_ref()?;
-                let utc = resolver.apply(naive, value, row_num).ok()?;
-                let status = if yearless {
-                    format!("examiner_supplied_year;{}", resolver.parse_status())
-                } else { resolver.parse_status().to_string() };
-                (utc, status, Some(resolver.label().to_string()))
+                let Some(resolver) = self.resolver.as_ref() else {
+                    return HuntResolutionOutcome::UnknownTimezone { year_supplied: yearless };
+                };
+                match resolver.apply_outcome(naive) {
+                    Ok(utc) => {
+                        let base_status = if source_rule_applied {
+                            "source_timezone_resolution"
+                        } else {
+                            "examiner_supplied_timezone"
+                        };
+                        let status = if yearless {
+                            format!("examiner_supplied_year;{base_status}")
+                        } else {
+                            base_status.to_string()
+                        };
+                        (utc, status, Some(resolver.label().to_string()))
+                    }
+                    Err(HuntResolutionOutcome::AmbiguousDst { candidates, timezone, .. }) => {
+                        return HuntResolutionOutcome::AmbiguousDst {
+                            candidates,
+                            timezone,
+                            year_supplied: yearless,
+                        };
+                    }
+                    Err(HuntResolutionOutcome::NonexistentDst { timezone, .. }) => {
+                        return HuntResolutionOutcome::NonexistentDst {
+                            timezone,
+                            year_supplied: yearless,
+                        };
+                    }
+                    Err(other) => return other,
+                }
             }
-            _ => return None,
         };
-        Some(HuntResolvedStamp {
+        HuntResolutionOutcome::Resolved(HuntResolvedStamp {
             epoch_ms: utc.timestamp_millis(),
+            subsec_nanos: utc.timestamp_subsec_nanos() % 1_000_000,
             utc_text: utc.to_rfc3339_opts(SecondsFormat::AutoSi, true),
             status,
             timezone,

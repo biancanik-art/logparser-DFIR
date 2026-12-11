@@ -192,6 +192,12 @@ pub fn get_session_db_path(app: &AppHandle, session_id: &str) -> Result<PathBuf,
     Ok(dir.join(format!("{sanitized_id}.db")))
 }
 
+fn remove_session_files(session_db_path: &Path) {
+    let _ = fs::remove_file(session_db_path);
+    let _ = fs::remove_file(session_db_path.with_extension("db-wal"));
+    let _ = fs::remove_file(session_db_path.with_extension("db-shm"));
+}
+
 fn init_session_db(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -206,6 +212,7 @@ fn init_session_db(conn: &Connection) -> Result<()> {
              sheet_name TEXT,
              source_row_num INTEGER NOT NULL,
              epoch_ms INTEGER,
+             subsec_nanos INTEGER NOT NULL DEFAULT 0,
              time_status INTEGER NOT NULL, -- 0 for dated, 1 for undated/unresolved
              utc_text TEXT,
              user TEXT,
@@ -215,18 +222,33 @@ fn init_session_db(conn: &Connection) -> Result<()> {
              mitre_tags TEXT,
              raw_fields_json TEXT
          );
+         CREATE TABLE IF NOT EXISTS unresolved_timestamps (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_path TEXT NOT NULL,
+             file_name TEXT NOT NULL,
+             sheet_name TEXT,
+             source_row_num INTEGER NOT NULL,
+             original_stamp TEXT,
+             resolution_status TEXT NOT NULL,
+             applied_timezone TEXT,
+             ambiguous_utc_1 TEXT,
+             ambiguous_utc_2 TEXT,
+             included_in_timeline INTEGER NOT NULL DEFAULT 0,
+             raw_summary TEXT
+         );
 
          CREATE INDEX IF NOT EXISTS idx_timeline_chrono ON timeline_events (
-             time_status ASC, epoch_ms ASC, file_name ASC, source_row_num ASC
+             time_status ASC, epoch_ms ASC, subsec_nanos ASC, file_name ASC, source_row_num ASC
          );
          CREATE INDEX IF NOT EXISTS idx_timeline_chrono_desc ON timeline_events (
-             time_status ASC, epoch_ms DESC, file_name ASC, source_row_num ASC
+             time_status ASC, epoch_ms DESC, subsec_nanos DESC, file_name ASC, source_row_num ASC
          );
          CREATE INDEX IF NOT EXISTS idx_timeline_source ON timeline_events (source_path, source_row_num);
          CREATE INDEX IF NOT EXISTS idx_timeline_user ON timeline_events (user);
          CREATE INDEX IF NOT EXISTS idx_timeline_host ON timeline_events (host);
          CREATE INDEX IF NOT EXISTS idx_timeline_action ON timeline_events (action);"
     )?;
+    let _ = conn.execute("ALTER TABLE timeline_events ADD COLUMN subsec_nanos INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
 }
 
@@ -361,10 +383,11 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
         total_matches: 0, file_hits: Vec::new(),
     }).collect();
     let mut undated_matches = 0usize;
+    let mut unresolved_diag_count = 0usize;
     for (src_idx, target) in spec.targets.iter().enumerate() {
         if is_session_cancelled(session_id) {
             let _ = session_conn.close();
-            let _ = fs::remove_file(session_db_path);
+            remove_session_files(session_db_path);
             return Err("Timeline query build was cancelled by examiner.".to_string());
         }
 
@@ -431,7 +454,13 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
             }
         };
         let fallback = stored_rule.overlay(&spec.time_rule);
-        let source_rule = spec.source_time_rules.get(&target.path)
+        let override_rule = spec.source_time_rules.get(&target.path).or_else(|| {
+            let norm = target.path.replace('\\', "/");
+            spec.source_time_rules.iter().find_map(|(k, v)| (k.replace('\\', "/") == norm).then_some(v))
+        });
+        let source_rule_applied = override_rule.as_ref().is_some_and(|r| r.timezone.is_some())
+            || stored_rule.timezone.is_some();
+        let source_rule = override_rule
             .map(|r| r.overlay(&fallback)).unwrap_or(fallback);
         let time_policy = time::HuntTimePolicy::new(&source_rule)
             .map_err(|e| format!("Time rule for {}: {e}", target.path))?;
@@ -445,6 +474,13 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
             for field in analyst::candidate_timestamp_columns_with_options(&source_conn, &columns, spec.include_access_time) {
                 if !timestamp_fields.contains(&field) { timestamp_fields.push(field); }
             }
+        }
+        if !spec.include_access_time {
+            timestamp_fields.retain(|field| {
+                let orig = columns.iter().find(|c| c.sql_name == *field)
+                    .map(|c| c.original_name.as_str()).unwrap_or(field.as_str());
+                !analyst::is_access_timestamp_name(orig)
+            });
         }
         timestamp_fields.retain(|name| {
             let n = name.to_ascii_lowercase();
@@ -485,6 +521,12 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
             if raw_only > 0 {
                 source_errors.push(SourceCoverageError { source_path: target.path.clone(), sheet: Some(sheet_name.clone()),
                     error_message: format!("{raw_only} binary string records; this is raw string coverage, not complete structured artifact parsing") });
+            } else if columns.iter().any(|c| c.sql_name == "string_encoding") {
+                let total_rows: i64 = source_conn.query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0)).unwrap_or(0);
+                if total_rows == 0 {
+                    source_errors.push(SourceCoverageError { source_path: target.path.clone(), sheet: Some(sheet_name.clone()),
+                        error_message: "0 extracted binary strings; binary artifact not structured-parsed".into() });
+                }
             }
         }
         // A retained parse failure is searchable, but cannot certify full parsing.
@@ -503,7 +545,7 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
         for chunk in candidate_rows.chunks(chunk_size) {
             if is_session_cancelled(session_id) {
                 let _ = session_conn.close();
-                let _ = fs::remove_file(session_db_path);
+                remove_session_files(session_db_path);
                 return Err("Timeline query build was cancelled by examiner.".to_string());
             }
 
@@ -518,7 +560,6 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
                     .map_err(|e| format!("Read retained failure {}:{}: {e}", target.path, id))?);
             }
 
-            // Insert events into session database in a single transaction
             let tx = session_conn
                 .transaction()
                 .map_err(|e| format!("Session transaction error: {e}"))?;
@@ -528,11 +569,20 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
                     .prepare_cached(
                         "INSERT OR REPLACE INTO timeline_events (
                              stable_event_id, source_path, file_name, sheet_name,
-                             source_row_num, epoch_ms, time_status, utc_text,
+                             source_row_num, epoch_ms, subsec_nanos, time_status, utc_text,
                              user, host, action, details, mitre_tags, raw_fields_json
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     )
                     .map_err(|e| format!("Prepare insert error: {e}"))?;
+                let mut insert_unresolved_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO unresolved_timestamps (
+                             source_path, file_name, sheet_name, source_row_num,
+                             original_stamp, resolution_status, applied_timezone,
+                             ambiguous_utc_1, ambiguous_utc_2, included_in_timeline, raw_summary
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    )
+                    .map_err(|e| format!("Prepare unresolved insert error: {e}"))?;
 
                 for mut ev in events {
                     if clean_indicators.is_empty() && ev.row_num > 0 {
@@ -544,27 +594,65 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
                             continue;
                         }
                     }
-                    // Reconstruct from actual evidence fields; do not inherit the
-                    // legacy analyst's fallback that interpreted naive time as UTC.
                     let status = ev.raw_fields.get("stamp_status").map(String::as_str).unwrap_or("");
                     let mut resolved = Vec::<(String, time::HuntResolvedStamp)>::new();
-                    if status == "unresolved_local" || status == "unresolved_year" {
-                        if let Some(original) = ev.raw_fields.get("original_stamp") {
-                            if let Some(stamp) = time_policy.resolve(original, ev.row_num, false, status == "unresolved_year") {
-                                resolved.push(("original_stamp".into(), stamp));
+                    let mut diag_status: Option<String> = None;
+                    let mut diag_tz: Option<String> = source_rule.timezone.clone();
+                    let mut diag_cands: Option<[String; 2]> = ev.raw_fields.get("ambiguous_utc_candidates")
+                        .and_then(|s| serde_json::from_str::<[String; 2]>(s).ok());
+                    let mut record_outcome = |outcome: time::HuntResolutionOutcome, field_name: String| {
+                        match outcome {
+                            time::HuntResolutionOutcome::Resolved(stamp) => {
+                                resolved.push((field_name, stamp));
                             }
+                            time::HuntResolutionOutcome::AmbiguousDst { candidates, timezone, year_supplied } => {
+                                diag_cands = Some(candidates);
+                                diag_tz = Some(timezone);
+                                diag_status = Some(if year_supplied { "examiner_supplied_year;ambiguous_dst".into() } else { "ambiguous_dst".into() });
+                            }
+                            time::HuntResolutionOutcome::NonexistentDst { timezone, year_supplied } => {
+                                diag_tz = Some(timezone);
+                                diag_status = Some(if year_supplied { "examiner_supplied_year;nonexistent_dst".into() } else { "nonexistent_dst".into() });
+                            }
+                            time::HuntResolutionOutcome::UnknownTimezone { .. } => {
+                                diag_status.get_or_insert_with(|| "unknown_timezone".into());
+                            }
+                            time::HuntResolutionOutcome::UnknownYear => {
+                                diag_status.get_or_insert_with(|| "unknown_year".into());
+                            }
+                            time::HuntResolutionOutcome::InvalidTimestamp => {
+                                diag_status.get_or_insert_with(|| "invalid_timestamp".into());
+                            }
+                            time::HuntResolutionOutcome::MissingTimestamp => {
+                                diag_status.get_or_insert_with(|| "missing_timestamp".into());
+                            }
+                        }
+                    };
+                    if matches!(status, "unresolved_local" | "unresolved_year" | "ambiguous_dst" | "nonexistent_dst") {
+                        if let Some(original) = ev.raw_fields.get("original_stamp").cloned() {
+                            let outcome = time_policy.resolve_detailed(
+                                &original,
+                                ev.row_num,
+                                false,
+                                status == "unresolved_year",
+                                source_rule_applied,
+                            );
+                            record_outcome(outcome, "original_stamp".into());
+                        } else if status == "ambiguous_dst" || status == "nonexistent_dst" {
+                            diag_status = Some(status.to_string());
                         }
                     } else if !status.starts_with("unresolved") && status != "continuation_undated" {
                         for field in &timestamp_fields {
                             let col = columns.iter().find(|c| c.sql_name == *field);
                             let name = col.map(|c| c.original_name.as_str()).unwrap_or(field);
-                            let Some(value) = ev.raw_fields.get(name).or_else(|| ev.raw_fields.get(field)) else { continue; };
+                            let Some(value) = ev.raw_fields.get(name).or_else(|| ev.raw_fields.get(field)).cloned() else { continue; };
                             let label = name.to_ascii_lowercase();
                             let declared_utc = label.ends_with("_utc") || label.contains("(utc)") || label == "utctime" || label == "utc_time";
-                            if let Some(stamp) = time_policy.resolve(value, ev.row_num, declared_utc, false) {
-                                resolved.push((name.to_string(), stamp));
-                            }
+                            let outcome = time_policy.resolve_detailed(&value, ev.row_num, declared_utc, false, source_rule_applied);
+                            record_outcome(outcome, name.to_string());
                         }
+                    } else {
+                        diag_status = Some(status.to_string());
                     }
                     let in_window = |epoch: i64| spec.from_epoch.is_none_or(|from| epoch >= from) && spec.to_epoch.is_none_or(|to| epoch <= to);
                     let selected = if spec.from_epoch.is_some() || spec.to_epoch.is_some() {
@@ -572,23 +660,69 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
                     } else { resolved.first() };
                     if selected.is_none() && !resolved.is_empty() { continue; }
                     ev.epoch_ms = selected.map(|(_, stamp)| stamp.epoch_ms);
+                    let subsec_nanos = selected.map(|(_, stamp)| stamp.subsec_nanos as i64).unwrap_or(0);
                     ev.utc_text = selected.map(|(_, stamp)| stamp.utc_text.clone());
+                    let resolved_status_str;
                     if let Some((field, stamp)) = selected {
                         ev.raw_fields.insert("hunt_timestamp_field".into(), field.clone());
                         ev.raw_fields.insert("hunt_timestamp_status".into(), stamp.status.clone());
                         if let Some(zone) = &stamp.timezone { ev.raw_fields.insert("hunt_timezone".into(), zone.clone()); }
                         ev.raw_fields.insert("hunt_resolved_timestamps".into(), serde_json::to_string(&resolved).map_err(|e| e.to_string())?);
+                        resolved_status_str = stamp.status.clone();
                     } else {
-                        ev.raw_fields.insert("hunt_timestamp_status".into(), "unresolved_or_absent".into());
+                        resolved_status_str = diag_status.clone().unwrap_or_else(|| {
+                            if status.is_empty() { "missing_timestamp".into() } else { status.to_string() }
+                        });
+                        ev.raw_fields.insert("hunt_timestamp_status".into(), resolved_status_str.clone());
+                        if let Some(ref cands) = diag_cands {
+                            if let Ok(json) = serde_json::to_string(cands) {
+                                ev.raw_fields.insert("hunt_ambiguous_utc_candidates".into(), json);
+                            }
+                        }
+                        if let Some(ref tz) = diag_tz {
+                            ev.raw_fields.entry("hunt_timezone".into()).or_insert_with(|| tz.clone());
+                        }
                     }
                     let epoch = ev.epoch_ms;
-                    // Undated artifacts cannot satisfy a bounded date-only query.
-                    if epoch.is_none() && (!spec.include_undated || (clean_indicators.is_empty()
-                        && (spec.from_epoch.is_some() || spec.to_epoch.is_some()))) {
+                    let is_binary_row = ev.raw_fields.get("artifact_kind").map(String::as_str) == Some("extracted_binary_string");
+                    let is_excluded_undated = epoch.is_none() && (!spec.include_undated || (clean_indicators.is_empty()
+                        && (spec.from_epoch.is_some() || spec.to_epoch.is_some())));
+                    if epoch.is_none() && (!is_binary_row || diag_cands.is_some()) {
+                        let is_priority_diag = diag_cands.is_some() || matches!(
+                            resolved_status_str.as_str(),
+                            "ambiguous_dst" | "nonexistent_dst" | "examiner_supplied_year;ambiguous_dst" | "examiner_supplied_year;nonexistent_dst"
+                        );
+                        if is_priority_diag || unresolved_diag_count < EXCEL_SHEET_ROW_LIMIT {
+                            unresolved_diag_count += 1;
+                            let orig_stamp = ev.raw_fields.get("original_stamp").cloned()
+                                .or_else(|| ev.raw_fields.get("timestamp").cloned());
+                            let raw_summary: String = ev.details.as_deref()
+                                .or_else(|| ev.raw_fields.get("raw_line").map(String::as_str))
+                                .unwrap_or("")
+                                .chars().take(500).collect();
+                            let (c1, c2) = match &diag_cands {
+                                Some([a, b]) => (Some(a.as_str()), Some(b.as_str())),
+                                None => (None, None),
+                            };
+                            insert_unresolved_stmt.execute(params![
+                                ev.path,
+                                ev.file_name,
+                                sheet_name,
+                                ev.row_num,
+                                orig_stamp,
+                                resolved_status_str,
+                                diag_tz,
+                                c1,
+                                c2,
+                                if is_excluded_undated { 0i64 } else { 1i64 },
+                                raw_summary,
+                            ]).map_err(|e| format!("Insert unresolved diagnostic error: {e}"))?;
+                        }
+                    }
+                    if is_excluded_undated {
                         time_coverage.unresolved_excluded += 1;
                         continue;
                     }
-                    // If time bounds are requested, evaluate here
                     if let Some(from_ep) = spec.from_epoch {
                         if let Some(ep) = epoch {
                             if ep < from_ep {
@@ -635,6 +769,7 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
                             sheet_name,
                             ev.row_num,
                             ev.epoch_ms,
+                            subsec_nanos,
                             time_status,
                             ev.utc_text,
                             ev.user,
@@ -725,6 +860,8 @@ fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
         "heuristicallyFilteredRows": heuristically_filtered_rows,
         "unresolvedExcludedTotal": unresolved_excluded_total,
         "sourceCount": total_sources,
+        "applicationVersion": env!("CARGO_PKG_VERSION"),
+        "buildCommit": env!("LOGPARSER_GIT_COMMIT"),
     });
     session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('hunt_parameters', ?1)",
         [serde_json::to_string(&requested).map_err(|e| e.to_string())?])
@@ -837,9 +974,7 @@ fn build_session_query_clauses(
             format!("ORDER BY source_row_num {dir}")
         }
         _ => {
-            // Default deterministic chronological total order:
-            // (timestamp-status, normalized-epoch, file-name, source-row-number)
-            format!("ORDER BY time_status ASC, epoch_ms {dir}, file_name ASC, source_row_num ASC")
+            format!("ORDER BY time_status ASC, epoch_ms {dir}, subsec_nanos {dir}, file_name ASC, source_row_num ASC")
         }
     };
 
@@ -1151,6 +1286,231 @@ pub async fn close_unified_timeline_session(app: AppHandle, session_id: String) 
 
 const EXCEL_SHEET_ROW_LIMIT: usize = 1_000_000;
 
+struct ExportRow {
+    file_name: String,
+    path: String,
+    sheet_name: String,
+    row_num: i64,
+    utc_text: Option<String>,
+    epoch_ms: Option<i64>,
+    user: Option<String>,
+    host: Option<String>,
+    action: Option<String>,
+    details: Option<String>,
+    mitre_tags: Option<String>,
+    raw_json: Option<String>,
+    time_status: i64,
+    source_record_num: String,
+    archive_member: String,
+    byte_offset: String,
+    original_stamp: String,
+    ts_field: String,
+    ts_status: String,
+    applied_tz: String,
+    matched_iocs: String,
+    ambiguous_cands: Option<[String; 2]>,
+}
+
+impl ExportRow {
+    fn from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let file_name: String = r.get(0)?;
+        let path: String = r.get(1)?;
+        let sheet_name: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let row_num: i64 = r.get(3)?;
+        let utc_text: Option<String> = r.get(4)?;
+        let epoch_ms: Option<i64> = r.get(5)?;
+        let user: Option<String> = r.get(6)?;
+        let host: Option<String> = r.get(7)?;
+        let action: Option<String> = r.get(8)?;
+        let details: Option<String> = r.get(9)?;
+        let mitre_tags: Option<String> = r.get(10)?;
+        let raw_json: Option<String> = r.get(11)?;
+        let time_status: i64 = r.get(12)?;
+
+        let raw_map: HashMap<String, String> = raw_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        let get_raw = |k: &str| raw_map.get(k).cloned().unwrap_or_default();
+        let ambiguous_cands = raw_map
+            .get("hunt_ambiguous_utc_candidates")
+            .or_else(|| raw_map.get("ambiguous_utc_candidates"))
+            .and_then(|s| serde_json::from_str::<[String; 2]>(s).ok());
+
+        Ok(Self {
+            file_name,
+            path,
+            sheet_name,
+            row_num,
+            utc_text,
+            epoch_ms,
+            user,
+            host,
+            action,
+            details,
+            mitre_tags,
+            raw_json,
+            time_status,
+            source_record_num: get_raw("source_record_num"),
+            archive_member: get_raw("archive_member"),
+            byte_offset: get_raw("byte_offset"),
+            original_stamp: get_raw("original_stamp"),
+            ts_field: get_raw("hunt_timestamp_field"),
+            ts_status: get_raw("hunt_timestamp_status"),
+            applied_tz: get_raw("hunt_timezone"),
+            matched_iocs: get_raw("matched_iocs"),
+            ambiguous_cands,
+        })
+    }
+}
+
+const EVENT_EXPORT_SELECT_SQL: &str =
+    "SELECT file_name, source_path, sheet_name, source_row_num, utc_text, epoch_ms,
+            user, host, action, details, mitre_tags, raw_fields_json, time_status
+     FROM timeline_events";
+
+fn event_export_headers(raw_header: &'static str) -> [&'static str; 22] {
+    [
+        "#",
+        "Source File",
+        "File Path",
+        "Sheet",
+        "Source Row",
+        "Source Record Num",
+        "Archive Member",
+        "Byte Offset",
+        "Original Timestamp",
+        "Timestamp (UTC)",
+        "Epoch (ms)",
+        "Timestamp Field",
+        "Resolution Status",
+        "Applied Timezone",
+        "User / Identity",
+        "Host / IP",
+        "Operation / Action",
+        "Details / Parameters",
+        "MITRE / Threat Tags",
+        "Matched IOCs",
+        "Time Status",
+        raw_header,
+    ]
+}
+
+fn write_xlsx_event_row(
+    sheet: &mut rust_xlsxwriter::Worksheet,
+    excel_row: u32,
+    seq_num: usize,
+    ev: &ExportRow,
+    oversized_raw_count: &mut usize,
+) -> Result<(), String> {
+    let w_str = |s: &mut rust_xlsxwriter::Worksheet, col: u16, val: &str| -> Result<(), String> {
+        let safe = if val.encode_utf16().count() > 32767 {
+            let truncated: String = val.chars().take(16000).collect();
+            format!("{truncated} [truncated at Excel cell limit; see CSV]")
+        } else {
+            val.to_string()
+        };
+        s.write_string(excel_row, col, &safe).map_err(|e| format!("Write cell error: {e}"))?;
+        Ok(())
+    };
+    sheet.write_number(excel_row, 0, seq_num as f64).map_err(|e| format!("Write cell error: {e}"))?;
+    w_str(sheet, 1, &ev.file_name)?;
+    w_str(sheet, 2, &ev.path)?;
+    w_str(sheet, 3, &ev.sheet_name)?;
+    sheet.write_number(excel_row, 4, ev.row_num as f64).map_err(|e| format!("Write cell error: {e}"))?;
+    w_str(sheet, 5, &ev.source_record_num)?;
+    w_str(sheet, 6, &ev.archive_member)?;
+    w_str(sheet, 7, &ev.byte_offset)?;
+    w_str(sheet, 8, &ev.original_stamp)?;
+    w_str(sheet, 9, ev.utc_text.as_deref().unwrap_or("—"))?;
+    if let Some(ep) = ev.epoch_ms {
+        sheet.write_number(excel_row, 10, ep as f64).map_err(|e| format!("Write cell error: {e}"))?;
+    }
+    w_str(sheet, 11, &ev.ts_field)?;
+    w_str(sheet, 12, &ev.ts_status)?;
+    w_str(sheet, 13, &ev.applied_tz)?;
+    w_str(sheet, 14, ev.user.as_deref().unwrap_or("—"))?;
+    w_str(sheet, 15, ev.host.as_deref().unwrap_or("—"))?;
+    w_str(sheet, 16, ev.action.as_deref().unwrap_or("—"))?;
+    w_str(sheet, 17, ev.details.as_deref().unwrap_or("—"))?;
+    w_str(sheet, 18, ev.mitre_tags.as_deref().unwrap_or("—"))?;
+    w_str(sheet, 19, &ev.matched_iocs)?;
+    let time_label = if ev.time_status == 0 { "dated" } else { "undated / unresolved" };
+    w_str(sheet, 20, time_label)?;
+
+    let raw = ev.raw_json.as_deref().unwrap_or("");
+    let display = if raw.encode_utf16().count() > 32767 {
+        *oversized_raw_count += 1;
+        "[Excel cell limit exceeded; export CSV for the complete original field JSON]".to_string()
+    } else {
+        raw.to_string()
+    };
+    sheet.write_string(excel_row, 21, &display).map_err(|e| format!("Write cell error: {e}"))?;
+    Ok(())
+}
+
+fn write_xlsx_event_partition(
+    workbook: &mut rust_xlsxwriter::Workbook,
+    base_sheet_name: &str,
+    rows: &[ExportRow],
+    bold_format: &rust_xlsxwriter::Format,
+    create_when_empty: bool,
+    sheet_ranges: &mut Vec<(String, usize, usize)>,
+    oversized_raw_count: &mut usize,
+) -> Result<(usize, usize), String> {
+    if rows.is_empty() && !create_when_empty {
+        return Ok((0, 0));
+    }
+    let headers = event_export_headers("Raw Fields JSON (CSV contains full value)");
+    let mut part_num = 1usize;
+    let mut sheet = workbook.add_worksheet();
+    sheet.set_name(base_sheet_name).map_err(|e| format!("Set sheet name error: {e}"))?;
+    for (c_idx, h) in headers.iter().enumerate() {
+        sheet.write_string_with_format(0, c_idx as u16, *h, bold_format)
+            .map_err(|e| format!("Write header error: {e}"))?;
+    }
+    let mut exported = 0usize;
+    let mut row_in_sheet = 0usize;
+    let mut range_start = 1usize;
+
+    for ev in rows {
+        if row_in_sheet >= EXCEL_SHEET_ROW_LIMIT {
+            let done_name = if part_num == 1 {
+                base_sheet_name.to_string()
+            } else {
+                format!("{base_sheet_name} {part_num}")
+            };
+            sheet_ranges.push((done_name, range_start, exported));
+            part_num += 1;
+            range_start = exported + 1;
+            row_in_sheet = 0;
+
+            sheet = workbook.add_worksheet();
+            let next_name = format!("{base_sheet_name} {part_num}");
+            sheet.set_name(&next_name).map_err(|e| format!("Set sheet name error: {e}"))?;
+            for (c_idx, h) in headers.iter().enumerate() {
+                sheet.write_string_with_format(0, c_idx as u16, *h, bold_format)
+                    .map_err(|e| format!("Write header error: {e}"))?;
+            }
+        }
+        row_in_sheet += 1;
+        exported += 1;
+        write_xlsx_event_row(sheet, row_in_sheet as u32, exported, ev, oversized_raw_count)?;
+    }
+
+    let final_name = if part_num == 1 {
+        base_sheet_name.to_string()
+    } else {
+        format!("{base_sheet_name} {part_num}")
+    };
+    if exported > 0 {
+        sheet_ranges.push((final_name, range_start, exported));
+    } else {
+        sheet_ranges.push((final_name, 0, 0));
+    }
+    Ok((exported, part_num))
+}
+
 #[tauri::command]
 pub async fn export_unified_timeline_session_xlsx(
     app: AppHandle,
@@ -1202,333 +1562,355 @@ pub fn export_unified_timeline_session_xlsx_to_path(
         sort_desc,
     );
 
-        // Count expected rows
-        let count_sql = format!("SELECT COUNT(*) FROM timeline_events {where_sql}");
-        let mut count_stmt = conn
-            .prepare(&count_sql)
-            .map_err(|e| format!("Prepare count error: {e}"))?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let expected_count: usize = count_stmt
-            .query_row(&param_refs[..], |r| r.get(0))
-            .map_err(|e| format!("Query count error: {e}"))?;
+    let count_sql = format!("SELECT COUNT(*) FROM timeline_events {where_sql}");
+    let mut count_stmt = conn
+        .prepare(&count_sql)
+        .map_err(|e| format!("Prepare count error: {e}"))?;
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+    let expected_count: usize = count_stmt
+        .query_row(&param_refs[..], |r| r.get(0))
+        .map_err(|e| format!("Query count error: {e}"))?;
 
-        let mut workbook = rust_xlsxwriter::Workbook::new();
-        let bold_format = rust_xlsxwriter::Format::new().set_bold();
+    let select_sql = format!("{EVENT_EXPORT_SELECT_SQL} {where_sql} {order_sql}");
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(|e| format!("Prepare export query error: {e}"))?;
+    let rows = stmt
+        .query_map(&param_refs[..], ExportRow::from_sql)
+        .map_err(|e| format!("Export query error: {e}"))?;
 
-        let headers = [
-            "#",
-            "Source File",
-            "File Path",
-            "Source Row",
-            "Timestamp (UTC)",
-            "Epoch (ms)",
-            "User / Identity",
-            "Host / IP",
-            "Operation / Action",
-            "Details / Parameters",
-            "MITRE / Threat Tags",
-            "Time Status",
-            "Raw Fields JSON (CSV contains full value)",
-        ];
-
-        let mut current_sheet_num = 1;
-        let mut current_sheet = workbook.add_worksheet();
-        let base_sheet_name = "MASTER TIMELINE";
-        current_sheet
-            .set_name(base_sheet_name)
-            .map_err(|e| format!("Set sheet name error: {e}"))?;
-
-        for (c_idx, h) in headers.iter().enumerate() {
-            current_sheet
-                .write_string_with_format(0, c_idx as u16, *h, &bold_format)
-                .map_err(|e| format!("Write header error: {e}"))?;
+    let mut dated_rows = Vec::new();
+    let mut undated_rows = Vec::new();
+    for res in rows {
+        let ev = res.map_err(|e| format!("Read row error: {e}"))?;
+        if ev.time_status == 0 {
+            dated_rows.push(ev);
+        } else {
+            undated_rows.push(ev);
         }
+    }
 
-        let select_sql = format!(
-            "SELECT file_name, source_path, source_row_num, utc_text, epoch_ms,
-                    user, host, action, details, mitre_tags, raw_fields_json, time_status
-             FROM timeline_events
-             {where_sql}
-             {order_sql}"
-        );
+    let ind_results: Vec<BatchIndicatorResult> = conn
+        .query_row("SELECT value FROM session_metadata WHERE key='indicator_results'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    let has_indicators = !ind_results.is_empty();
 
-        let mut stmt = conn
-            .prepare(&select_sql)
-            .map_err(|e| format!("Prepare export query error: {e}"))?;
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let bold_format = rust_xlsxwriter::Format::new().set_bold();
+    let mut sheet_ranges: Vec<(String, usize, usize)> = Vec::new();
+    let mut oversized_raw_count = 0usize;
 
-        let rows = stmt
-            .query_map(&param_refs[..], |r| {
+    let (master_count, master_sheets) = write_xlsx_event_partition(
+        &mut workbook,
+        "MASTER TIMELINE",
+        &dated_rows,
+        &bold_format,
+        true,
+        &mut sheet_ranges,
+        &mut oversized_raw_count,
+    )?;
+
+    let (undated_ioc_count, undated_ioc_sheets) = if has_indicators {
+        write_xlsx_event_partition(
+            &mut workbook,
+            "UNDATED IOC HITS",
+            &undated_rows,
+            &bold_format,
+            false,
+            &mut sheet_ranges,
+            &mut oversized_raw_count,
+        )?
+    } else {
+        (0, 0)
+    };
+
+    let (unresolved_timeline_count, unresolved_timeline_sheets) = if !has_indicators {
+        write_xlsx_event_partition(
+            &mut workbook,
+            "UNRESOLVED TIMESTAMPS",
+            &undated_rows,
+            &bold_format,
+            false,
+            &mut sheet_ranges,
+            &mut oversized_raw_count,
+        )?
+    } else {
+        (0, 0)
+    };
+
+    let total_exported = master_count + undated_ioc_count + unresolved_timeline_count;
+    let mut sheets_created = master_sheets + undated_ioc_sheets + unresolved_timeline_sheets;
+
+    if total_exported != expected_count {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Forensic completeness violation: expected {} matching events, but exported {}",
+            expected_count, total_exported
+        ));
+    }
+
+    let mut diagnostic_unresolved_count = 0usize;
+    if unresolved_timeline_sheets == 0 && table_exists(&conn, "unresolved_timestamps").unwrap_or(false) {
+        let mut u_stmt = conn
+            .prepare(
+                "SELECT file_name, source_path, sheet_name, source_row_num, original_stamp,
+                        resolution_status, applied_timezone, ambiguous_utc_1, ambiguous_utc_2,
+                        included_in_timeline, raw_summary
+                 FROM unresolved_timestamps
+                 ORDER BY id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Prepare unresolved diagnostics query error: {e}"))?;
+        let diag_rows: Vec<_> = u_stmt
+            .query_map([EXCEL_SHEET_ROW_LIMIT as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, i64>(11)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 ))
             })
-            .map_err(|e| format!("Export query error: {e}"))?;
+            .map_err(|e| format!("Query unresolved diagnostics error: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("Read unresolved diagnostics error: {e}"))?;
 
-        let mut total_exported = 0;
-        let mut row_in_sheet = 0;
-        let mut sheet_ranges: Vec<(String, usize, usize)> = Vec::new();
-        let mut range_start = 1;
-
-        for res in rows {
-            let (file_name, path, row_num, utc_text, epoch_ms, user, host, action, details, mitre_tags, raw_json, time_status) =
-                res.map_err(|e| format!("Read row error: {e}"))?;
-
-            if row_in_sheet >= EXCEL_SHEET_ROW_LIMIT {
-                sheet_ranges.push((
-                    if current_sheet_num == 1 {
-                        base_sheet_name.to_string()
-                    } else {
-                        format!("{base_sheet_name} {current_sheet_num}")
-                    },
-                    range_start,
-                    total_exported,
-                ));
-
-                current_sheet_num += 1;
-                range_start = total_exported + 1;
-                row_in_sheet = 0;
-
-                current_sheet = workbook.add_worksheet();
-                let next_name = format!("{base_sheet_name} {current_sheet_num}");
-                current_sheet
-                    .set_name(&next_name)
-                    .map_err(|e| format!("Set sheet name error: {e}"))?;
-
-                for (c_idx, h) in headers.iter().enumerate() {
-                    current_sheet
-                        .write_string_with_format(0, c_idx as u16, *h, &bold_format)
-                        .map_err(|e| format!("Write header error: {e}"))?;
-                }
+        if !diag_rows.is_empty() {
+            let u_sheet = workbook.add_worksheet();
+            u_sheet.set_name("UNRESOLVED TIMESTAMPS").map_err(|e| e.to_string())?;
+            let u_headers = [
+                "Source File",
+                "File Path",
+                "Sheet",
+                "Source Row",
+                "Original Timestamp",
+                "Resolution Status",
+                "Applied Timezone",
+                "Ambiguous UTC Candidate 1",
+                "Ambiguous UTC Candidate 2",
+                "Included in Master Timeline",
+                "Details / Raw Summary",
+            ];
+            for (i, h) in u_headers.iter().enumerate() {
+                u_sheet.write_string_with_format(0, i as u16, *h, &bold_format).map_err(|e| e.to_string())?;
             }
-
-            row_in_sheet += 1;
-            total_exported += 1;
-            let excel_row = row_in_sheet as u32;
-
-            current_sheet
-                .write_number(excel_row, 0, total_exported as f64)
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 1, &file_name)
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 2, &path)
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_number(excel_row, 3, row_num as f64)
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 4, utc_text.as_deref().unwrap_or("—"))
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            if let Some(ep) = epoch_ms {
-                current_sheet
-                    .write_number(excel_row, 5, ep as f64)
-                    .map_err(|e| format!("Write cell error: {e}"))?;
+            for (idx, row) in diag_rows.iter().enumerate() {
+                let r = (idx + 1) as u32;
+                u_sheet.write_string(r, 0, &row.0).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 1, &row.1).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 2, &row.2).map_err(|e| e.to_string())?;
+                u_sheet.write_number(r, 3, row.3 as f64).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 4, &row.4).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 5, &row.5).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 6, &row.6).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 7, &row.7).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 8, &row.8).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 9, if row.9 != 0 { "true (undated IOC hit)" } else { "false (excluded diagnostic)" }).map_err(|e| e.to_string())?;
+                u_sheet.write_string(r, 10, &row.10).map_err(|e| e.to_string())?;
             }
-            current_sheet
-                .write_string(excel_row, 6, user.as_deref().unwrap_or("—"))
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 7, host.as_deref().unwrap_or("—"))
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 8, action.as_deref().unwrap_or("—"))
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 9, details.as_deref().unwrap_or("—"))
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet
-                .write_string(excel_row, 10, mitre_tags.as_deref().unwrap_or("—"))
-                .map_err(|e| format!("Write cell error: {e}"))?;
-            current_sheet.write_string(excel_row, 11, if time_status == 0 { "dated" } else { "undated / unresolved" })
-                .map_err(|e| e.to_string())?;
-            let raw = raw_json.as_deref().unwrap_or("");
-            let display = if raw.encode_utf16().count() > 32767 {
-                "[Excel cell limit exceeded; export CSV for the complete original field JSON]".to_string()
-            } else { raw.to_string() };
-            current_sheet.write_string(excel_row, 12, &display).map_err(|e| e.to_string())?;
+            diagnostic_unresolved_count = diag_rows.len();
+            sheets_created += 1;
         }
+    }
 
-        sheet_ranges.push((
-            if current_sheet_num == 1 {
-                base_sheet_name.to_string()
-            } else {
-                format!("{base_sheet_name} {current_sheet_num}")
-            },
-            range_start,
-            total_exported,
-        ));
+    let needs_complete_csv = oversized_raw_count > 0 || total_exported > EXCEL_SHEET_ROW_LIMIT;
+    let complete_csv_note = if needs_complete_csv {
+        let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("timeline");
+        let csv_path = dest.with_file_name(format!("{stem}_complete.csv"));
+        let csv_str = csv_path.to_string_lossy().to_string();
+        export_unified_timeline_session_csv_to_path(
+            session_db_path,
+            &csv_str,
+            quick_search,
+            column_filters,
+            sort_column,
+            sort_desc,
+        )?;
+        csv_str
+    } else {
+        "Not required (all records fit within Excel limits)".to_string()
+    };
 
-        // Hard verification check: exported count must equal expected query count
-        if total_exported != expected_count {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!(
-                "Forensic completeness violation: expected {} matching events, but exported {}",
-                expected_count, total_exported
-            ));
-        }
+    let manifest_sheet = workbook.add_worksheet();
+    manifest_sheet
+        .set_name("MANIFEST")
+        .map_err(|e| format!("Set manifest sheet error: {e}"))?;
 
-        // Write MANIFEST sheet
-        let manifest_sheet = workbook.add_worksheet();
-        manifest_sheet
-            .set_name("MANIFEST")
-            .map_err(|e| format!("Set manifest sheet error: {e}"))?;
+    let coverage = session_coverage(&conn);
+    let source_errors: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_errors'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "[]".into());
+    let source_counts: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_counts'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "{}".into());
+    let time_json: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_time_coverage'", [], |r| r.get(0))
+        .map_err(|e| format!("Read timestamp coverage: {e}"))?;
+    let time_coverage: Vec<SourceTimeCoverage> = serde_json::from_str(&time_json).map_err(|e| e.to_string())?;
+    let unresolved_excluded_total: usize = time_coverage.iter().map(|s| s.unresolved_excluded).sum();
+    let active_filters_json = serde_json::json!({
+        "quickSearch": quick_search,
+        "columnFilters": column_filters.unwrap_or(&[]),
+        "sortColumn": sort_column,
+        "sortDesc": sort_desc,
+    }).to_string();
+    let manifest_meta = [
+        ("Export Type", "logparser-DFIR Complete Master Timeline"),
+        ("Application Version", env!("CARGO_PKG_VERSION")),
+        ("Build Commit", env!("LOGPARSER_GIT_COMMIT")),
+        ("Expected Matching Events", &expected_count.to_string()),
+        ("Master Timeline Events", &master_count.to_string()),
+        ("Undated IOC Hits", &undated_ioc_count.to_string()),
+        ("Unresolved Timeline Events", &unresolved_timeline_count.to_string()),
+        ("Total Exported Events", &total_exported.to_string()),
+        ("Excluded Undated Events", &unresolved_excluded_total.to_string()),
+        ("Unresolved Diagnostic Rows", &diagnostic_unresolved_count.to_string()),
+        ("Oversized Raw Records (>32767 UTF-16)", &oversized_raw_count.to_string()),
+        ("Complete CSV Companion", &complete_csv_note),
+        ("Active Filters", &active_filters_json),
+        ("Sheets Created", &sheets_created.to_string()),
+        ("Forensic Coverage Status", coverage.as_str()),
+        ("Source Coverage Note", "Export count reconciles Master Timeline + Undated IOC Hits + Unresolved Timeline Events without duplicate counting; excluded diagnostics are not added to Total Exported Events."),
+    ];
 
-        let coverage = session_coverage(&conn);
-        let source_errors: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_errors'", [], |r| r.get(0))
-            .unwrap_or_else(|_| "[]".into());
-        let source_counts: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_counts'", [], |r| r.get(0))
-            .unwrap_or_else(|_| "{}".into());
-        let time_json: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_time_coverage'", [], |r| r.get(0))
-            .map_err(|e| format!("Read timestamp coverage: {e}"))?;
-        let time_coverage: Vec<SourceTimeCoverage> = serde_json::from_str(&time_json).map_err(|e| e.to_string())?;
-        let unresolved_excluded_total: usize = time_coverage.iter().map(|s| s.unresolved_excluded).sum();
-        let manifest_meta = [
-            ("Export Type", "logparser-DFIR Complete Master Timeline"),
-            ("Application Version", env!("CARGO_PKG_VERSION")),
-            ("Expected Matching Events", &expected_count.to_string()),
-            ("Total Exported Events", &total_exported.to_string()),
-            ("Excluded Undated Events", &unresolved_excluded_total.to_string()),
-            ("Sheets Created", &current_sheet_num.to_string()),
-            ("Forensic Coverage Status", coverage.as_str()),
-            ("Source Coverage Note", "Export count applies to the session, not proof that every original artifact was parsed."),
-        ];
+    manifest_sheet
+        .write_string_with_format(0, 0, "Property", &bold_format)
+        .map_err(|e| format!("Write manifest: {e}"))?;
+    manifest_sheet
+        .write_string_with_format(0, 1, "Value", &bold_format)
+        .map_err(|e| format!("Write manifest: {e}"))?;
 
-        manifest_sheet
-            .write_string_with_format(0, 0, "Property", &bold_format)
-            .map_err(|e| format!("Write manifest: {e}"))?;
-        manifest_sheet
-            .write_string_with_format(0, 1, "Value", &bold_format)
-            .map_err(|e| format!("Write manifest: {e}"))?;
+    for (m_idx, (k, v)) in manifest_meta.iter().enumerate() {
+        let r = (m_idx + 1) as u32;
+        manifest_sheet.write_string(r, 0, *k).map_err(|e| format!("Write manifest: {e}"))?;
+        manifest_sheet.write_string(r, 1, *v).map_err(|e| format!("Write manifest: {e}"))?;
+    }
 
-        for (m_idx, (k, v)) in manifest_meta.iter().enumerate() {
-            let r = (m_idx + 1) as u32;
-            manifest_sheet.write_string(r, 0, *k).map_err(|e| format!("Write manifest: {e}"))?;
-            manifest_sheet.write_string(r, 1, *v).map_err(|e| format!("Write manifest: {e}"))?;
-        }
+    let range_header_row = (manifest_meta.len() + 3) as u32;
+    manifest_sheet
+        .write_string_with_format(range_header_row, 0, "Sheet Name", &bold_format)
+        .map_err(|e| format!("Write manifest: {e}"))?;
+    manifest_sheet
+        .write_string_with_format(range_header_row, 1, "Row Range", &bold_format)
+        .map_err(|e| format!("Write manifest: {e}"))?;
 
-        let range_header_row = (manifest_meta.len() + 3) as u32;
-        manifest_sheet
-            .write_string_with_format(range_header_row, 0, "Sheet Name", &bold_format)
-            .map_err(|e| format!("Write manifest: {e}"))?;
-        manifest_sheet
-            .write_string_with_format(range_header_row, 1, "Row Range", &bold_format)
-            .map_err(|e| format!("Write manifest: {e}"))?;
-
-        for (idx, (s_name, start, end)) in sheet_ranges.iter().enumerate() {
-            let r = range_header_row + 1 + idx as u32;
-            manifest_sheet.write_string(r, 0, s_name).map_err(|e| format!("Write manifest: {e}"))?;
-            manifest_sheet
-                .write_string(r, 1, &format!("{start} .. {end} ({})", end - start + 1))
-                .map_err(|e| format!("Write manifest: {e}"))?;
-        }
-
-        // Full per-source coverage is written as separate rows rather than a
-        // single potentially truncated Excel cell.
-        let coverage_sheet = workbook.add_worksheet();
-        coverage_sheet.set_name("SOURCE COVERAGE").map_err(|e| e.to_string())?;
-        coverage_sheet.write_string(0, 0, "Source Path").map_err(|e| e.to_string())?;
-        coverage_sheet.write_string(0, 1, "Matching Events").map_err(|e| e.to_string())?;
-        coverage_sheet.write_string(0, 2, "Coverage / Error").map_err(|e| e.to_string())?;
-        let counts: HashMap<String, usize> = serde_json::from_str(&source_counts).unwrap_or_default();
-        let errors: Vec<SourceCoverageError> = serde_json::from_str(&source_errors).unwrap_or_default();
-        let mut r = 1u32;
-        for (path, count) in counts {
-            coverage_sheet.write_string(r, 0, &path).map_err(|e| e.to_string())?;
-            coverage_sheet.write_number(r, 1, count as f64).map_err(|e| e.to_string())?;
-            coverage_sheet.write_string(r, 2, "Indexed source; see any errors below").map_err(|e| e.to_string())?;
-            r += 1;
-        }
-        for err in errors {
-            coverage_sheet.write_string(r, 0, &err.source_path).map_err(|e| e.to_string())?;
-            coverage_sheet.write_string(r, 2, &err.error_message).map_err(|e| e.to_string())?;
-            r += 1;
-        }
-        let time_sheet = workbook.add_worksheet();
-        time_sheet.set_name("UTC COVERAGE").map_err(|e| e.to_string())?;
-        let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields","Unresolved excluded"];
-        for (i,h) in headers.iter().enumerate() { time_sheet.write_string(0,i as u16,*h).map_err(|e| e.to_string())?; }
-        for (i,s) in time_coverage.iter().enumerate() {
-            let r = (i+1) as u32;
-            time_sheet.write_string(r,0,&s.source_path).map_err(|e| e.to_string())?;
-            time_sheet.write_string(r,1,&s.sheet).map_err(|e| e.to_string())?;
-            time_sheet.write_string(r,2,s.timezone.as_deref().unwrap_or("none")).map_err(|e| e.to_string())?;
-            time_sheet.write_string(r,3,s.date_convention.as_deref().unwrap_or("unspecified")).map_err(|e| e.to_string())?;
-            if let Some(year) = s.examiner_year { time_sheet.write_number(r,4,year as f64).map_err(|e| e.to_string())?; }
-            time_sheet.write_number(r,5,s.dated_matches as f64).map_err(|e| e.to_string())?;
-            time_sheet.write_number(r,6,s.unresolved_matches as f64).map_err(|e| e.to_string())?;
-            time_sheet.write_string(r,7,s.timestamp_fields.join(", ")).map_err(|e| e.to_string())?;
-            time_sheet.write_number(r,8,s.unresolved_excluded as f64).map_err(|e| e.to_string())?;
-        }
-        let parameters: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-            "SELECT value FROM session_metadata WHERE key='hunt_parameters'", [], |r| r.get(0)
-        )).map_err(|e| format!("Read hunt parameters: {e}"))?;
-        let parameter_sheet = workbook.add_worksheet();
-        parameter_sheet.set_name("HUNT PARAMETERS").map_err(|e| e.to_string())?;
-        parameter_sheet.write_string(0,0,"Parameter").map_err(|e| e.to_string())?;
-        parameter_sheet.write_string(0,1,"Value (JSON; split into numbered parts where needed)").map_err(|e| e.to_string())?;
-        let mut parameter_row = 1u32;
-        if let Some(json) = parameters {
-            let values: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-            for (key, value) in values {
-                let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
-                let chars: Vec<char> = text.chars().collect();
-                for (i, chunk) in chars.chunks(12000).enumerate() {
-                    let part: String = chunk.iter().collect();
-                    parameter_sheet.write_string(parameter_row,0,format!("{key} [{}]",i+1)).map_err(|e| e.to_string())?;
-                    parameter_sheet.write_string(parameter_row,1,part).map_err(|e| e.to_string())?;
-                    parameter_row += 1;
-                }
-            }
+    for (idx, (s_name, start, end)) in sheet_ranges.iter().enumerate() {
+        let r = range_header_row + 1 + idx as u32;
+        manifest_sheet.write_string(r, 0, s_name).map_err(|e| format!("Write manifest: {e}"))?;
+        let desc = if *end >= *start && *start > 0 {
+            format!("{start} .. {end} ({})", end - start + 1)
         } else {
-            parameter_sheet.write_string(parameter_row,0,"Unavailable for this older session").map_err(|e| e.to_string())?;
-        }
-        if let Ok(ind_json) = conn.query_row("SELECT value FROM session_metadata WHERE key='indicator_results'", [], |r| r.get::<_, String>(0)) {
-            if let Ok(ind_results) = serde_json::from_str::<Vec<BatchIndicatorResult>>(&ind_json) {
-                if !ind_results.is_empty() {
-                    let ioc_sheet = workbook.add_worksheet();
-                    ioc_sheet.set_name("IOC SEARCH RESULTS").map_err(|e| e.to_string())?;
-                    let ioc_headers = ["Indicator", "Type", "Total Matching Records", "Matching Files"];
-                    for (i, h) in ioc_headers.iter().enumerate() {
-                        ioc_sheet.write_string_with_format(0, i as u16, *h, &bold_format).map_err(|e| e.to_string())?;
-                    }
-                    for (idx, item) in ind_results.iter().enumerate() {
-                        let r = (idx + 1) as u32;
-                        ioc_sheet.write_string(r, 0, &item.indicator).map_err(|e| e.to_string())?;
-                        ioc_sheet.write_string(r, 1, &item.indicator_type).map_err(|e| e.to_string())?;
-                        ioc_sheet.write_number(r, 2, item.total_matches as f64).map_err(|e| e.to_string())?;
-                        let files_str: String = item.file_hits.iter().map(|f| format!("{} ({})", f.file_name, f.match_count)).collect::<Vec<_>>().join("; ");
-                        ioc_sheet.write_string(r, 3, &files_str).map_err(|e| e.to_string())?;
-                    }
-                }
+            "0 rows".to_string()
+        };
+        manifest_sheet
+            .write_string(r, 1, &desc)
+            .map_err(|e| format!("Write manifest: {e}"))?;
+    }
+
+    let coverage_sheet = workbook.add_worksheet();
+    coverage_sheet.set_name("SOURCE COVERAGE").map_err(|e| e.to_string())?;
+    coverage_sheet.write_string(0, 0, "Source Path").map_err(|e| e.to_string())?;
+    coverage_sheet.write_string(0, 1, "Matching Events").map_err(|e| e.to_string())?;
+    coverage_sheet.write_string(0, 2, "Coverage / Error").map_err(|e| e.to_string())?;
+    let counts: HashMap<String, usize> = serde_json::from_str(&source_counts).unwrap_or_default();
+    let errors: Vec<SourceCoverageError> = serde_json::from_str(&source_errors).unwrap_or_default();
+    let mut r = 1u32;
+    for (path, count) in counts {
+        coverage_sheet.write_string(r, 0, &path).map_err(|e| e.to_string())?;
+        coverage_sheet.write_number(r, 1, count as f64).map_err(|e| e.to_string())?;
+        coverage_sheet.write_string(r, 2, "Indexed source; see any errors below").map_err(|e| e.to_string())?;
+        r += 1;
+    }
+    for err in errors {
+        coverage_sheet.write_string(r, 0, &err.source_path).map_err(|e| e.to_string())?;
+        coverage_sheet.write_string(r, 2, &err.error_message).map_err(|e| e.to_string())?;
+        r += 1;
+    }
+
+    let time_sheet = workbook.add_worksheet();
+    time_sheet.set_name("UTC COVERAGE").map_err(|e| e.to_string())?;
+    let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields","Unresolved excluded"];
+    for (i,h) in headers.iter().enumerate() { time_sheet.write_string(0,i as u16,*h).map_err(|e| e.to_string())?; }
+    for (i,s) in time_coverage.iter().enumerate() {
+        let r = (i+1) as u32;
+        time_sheet.write_string(r,0,&s.source_path).map_err(|e| e.to_string())?;
+        time_sheet.write_string(r,1,&s.sheet).map_err(|e| e.to_string())?;
+        time_sheet.write_string(r,2,s.timezone.as_deref().unwrap_or("none")).map_err(|e| e.to_string())?;
+        time_sheet.write_string(r,3,s.date_convention.as_deref().unwrap_or("unspecified")).map_err(|e| e.to_string())?;
+        if let Some(year) = s.examiner_year { time_sheet.write_number(r,4,year as f64).map_err(|e| e.to_string())?; }
+        time_sheet.write_number(r,5,s.dated_matches as f64).map_err(|e| e.to_string())?;
+        time_sheet.write_number(r,6,s.unresolved_matches as f64).map_err(|e| e.to_string())?;
+        time_sheet.write_string(r,7,s.timestamp_fields.join(", ")).map_err(|e| e.to_string())?;
+        time_sheet.write_number(r,8,s.unresolved_excluded as f64).map_err(|e| e.to_string())?;
+    }
+
+    let parameters: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT value FROM session_metadata WHERE key='hunt_parameters'", [], |r| r.get(0)
+    )).map_err(|e| format!("Read hunt parameters: {e}"))?;
+    let parameter_sheet = workbook.add_worksheet();
+    parameter_sheet.set_name("HUNT PARAMETERS").map_err(|e| e.to_string())?;
+    parameter_sheet.write_string(0,0,"Parameter").map_err(|e| e.to_string())?;
+    parameter_sheet.write_string(0,1,"Value (JSON; split into numbered parts where needed)").map_err(|e| e.to_string())?;
+    let mut parameter_row = 1u32;
+    if let Some(json) = parameters {
+        let mut values: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        values.insert("activeFilters".into(), serde_json::json!({
+            "quickSearch": quick_search,
+            "columnFilters": column_filters.unwrap_or(&[]),
+            "sortColumn": sort_column,
+            "sortDesc": sort_desc,
+        }));
+        values.entry("applicationVersion").or_insert_with(|| serde_json::Value::String(env!("CARGO_PKG_VERSION").into()));
+        values.entry("buildCommit").or_insert_with(|| serde_json::Value::String(env!("LOGPARSER_GIT_COMMIT").into()));
+        for (key, value) in values {
+            let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+            let chars: Vec<char> = text.chars().collect();
+            for (i, chunk) in chars.chunks(12000).enumerate() {
+                let part: String = chunk.iter().collect();
+                parameter_sheet.write_string(parameter_row,0,format!("{key} [{}]",i+1)).map_err(|e| e.to_string())?;
+                parameter_sheet.write_string(parameter_row,1,part).map_err(|e| e.to_string())?;
+                parameter_row += 1;
             }
         }
-        // Save atomically
-        workbook
-            .save(&temp_path)
-            .map_err(|e| format!("Failed to save workbook to {}: {e}", temp_path.display()))?;
+    } else {
+        parameter_sheet.write_string(parameter_row,0,"Unavailable for this older session").map_err(|e| e.to_string())?;
+    }
 
-        // Rename temp to dest atomically
-        fs::rename(&temp_path, &dest)
-            .map_err(|e| format!("Failed to rename {} to {}: {e}", temp_path.display(), dest.display()))?;
+    if !ind_results.is_empty() {
+        let ioc_sheet = workbook.add_worksheet();
+        ioc_sheet.set_name("IOC SEARCH RESULTS").map_err(|e| e.to_string())?;
+        let ioc_headers = ["Indicator", "Type", "Total Matching Records", "Matching Files"];
+        for (i, h) in ioc_headers.iter().enumerate() {
+            ioc_sheet.write_string_with_format(0, i as u16, *h, &bold_format).map_err(|e| e.to_string())?;
+        }
+        for (idx, item) in ind_results.iter().enumerate() {
+            let r = (idx + 1) as u32;
+            ioc_sheet.write_string(r, 0, &item.indicator).map_err(|e| e.to_string())?;
+            ioc_sheet.write_string(r, 1, &item.indicator_type).map_err(|e| e.to_string())?;
+            ioc_sheet.write_number(r, 2, item.total_matches as f64).map_err(|e| e.to_string())?;
+            let files_str: String = item.file_hits.iter().map(|f| format!("{} ({})", f.file_name, f.match_count)).collect::<Vec<_>>().join("; ");
+            ioc_sheet.write_string(r, 3, &files_str).map_err(|e| e.to_string())?;
+        }
+    }
 
-        Ok(TimelineExportResult {
-            dest_path,
-            total_exported,
-            sheets_created: current_sheet_num,
-            manifest_sheet: "MANIFEST".to_string(),
-        })
+    workbook
+        .save(&temp_path)
+        .map_err(|e| format!("Failed to save workbook to {}: {e}", temp_path.display()))?;
+
+    fs::rename(&temp_path, &dest)
+        .map_err(|e| format!("Failed to rename {} to {}: {e}", temp_path.display(), dest.display()))?;
+
+    Ok(TimelineExportResult {
+        dest_path,
+        total_exported,
+        sheets_created,
+        manifest_sheet: "MANIFEST".to_string(),
+    })
 }
 
 #[tauri::command]
@@ -1543,133 +1925,122 @@ pub async fn export_unified_timeline_session_csv(
 ) -> Result<TimelineExportResult, String> {
     let session_db_path = get_session_db_path(&app, &session_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let dest = PathBuf::from(&dest_path);
-        let temp_path = dest.with_extension("tmp.csv");
-        if temp_path.exists() {
-            let _ = fs::remove_file(&temp_path);
-        }
-
-        let conn = Connection::open(&session_db_path)
-            .map_err(|e| format!("Failed to open session db: {e}"))?;
-
-        let (where_sql, params, order_sql) = build_session_query_clauses(
+        export_unified_timeline_session_csv_to_path(
+            &session_db_path,
+            &dest_path,
             quick_search.as_deref(),
             column_filters.as_deref(),
             sort_column.as_deref(),
             sort_desc.unwrap_or(false),
-        );
-
-        // Count expected rows
-        let count_sql = format!("SELECT COUNT(*) FROM timeline_events {where_sql}");
-        let mut count_stmt = conn
-            .prepare(&count_sql)
-            .map_err(|e| format!("Prepare count error: {e}"))?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let expected_count: usize = count_stmt
-            .query_row(&param_refs[..], |r| r.get(0))
-            .map_err(|e| format!("Query count error: {e}"))?;
-
-        let select_sql = format!(
-            "SELECT file_name, source_path, source_row_num, utc_text, epoch_ms,
-                    user, host, action, details, mitre_tags, raw_fields_json, time_status
-             FROM timeline_events
-             {where_sql}
-             {order_sql}"
-        );
-
-        let mut stmt = conn
-            .prepare(&select_sql)
-            .map_err(|e| format!("Prepare select error: {e}"))?;
-
-        let rows = stmt
-            .query_map(&param_refs[..], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
-            })
-            .map_err(|e| format!("Query error: {e}"))?;
-
-        let file = fs::File::create(&temp_path)
-            .map_err(|e| format!("Failed to create temp csv {}: {e}", temp_path.display()))?;
-        let mut writer = csv::WriterBuilder::new().from_writer(std::io::BufWriter::new(file));
-
-        writer
-            .write_record(&[
-                "#",
-                "Source File",
-                "File Path",
-                "Source Row",
-                "Timestamp (UTC)",
-                "Epoch (ms)",
-                "User / Identity",
-                "Host / IP",
-                "Operation / Action",
-                "Details / Parameters",
-                "MITRE / Threat Tags",
-                "Time Status",
-                "Raw Fields JSON",
-            ])
-            .map_err(|e| format!("Write CSV header error: {e}"))?;
-
-        let mut total_exported = 0;
-        for res in rows {
-            let (file_name, path, row_num, utc_text, epoch_ms, user, host, action, details, mitre_tags, raw_json, time_status) =
-                res.map_err(|e| format!("Read row error: {e}"))?;
-
-            total_exported += 1;
-            writer
-                .write_record(&[
-                    total_exported.to_string(),
-                    file_name,
-                    path,
-                    row_num.to_string(),
-                    utc_text.unwrap_or_else(|| "—".to_string()),
-                    epoch_ms.map(|e| e.to_string()).unwrap_or_default(),
-                    user.unwrap_or_else(|| "—".to_string()),
-                    host.unwrap_or_else(|| "—".to_string()),
-                    action.unwrap_or_else(|| "—".to_string()),
-                    details.unwrap_or_else(|| "—".to_string()),
-                    mitre_tags.unwrap_or_else(|| "—".to_string()),
-                    if time_status == 0 { "dated".to_string() } else { "undated / unresolved".to_string() },
-                    raw_json.unwrap_or_default(),
-                ])
-                .map_err(|e| format!("Write CSV row error: {e}"))?;
-        }
-
-        writer.flush().map_err(|e| format!("Flush CSV error: {e}"))?;
-        drop(writer);
-
-        if total_exported != expected_count {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!(
-                "Forensic completeness violation: expected {} matching events, but exported {}",
-                expected_count, total_exported
-            ));
-        }
-
-        fs::rename(&temp_path, &dest)
-            .map_err(|e| format!("Failed to rename {} to {}: {e}", temp_path.display(), dest.display()))?;
-
-        Ok(TimelineExportResult {
-            dest_path,
-            total_exported,
-            sheets_created: 1,
-            manifest_sheet: "None (CSV)".to_string(),
-        })
+        )
     })
     .await
     .map_err(|e| format!("Export CSV task join error: {e}"))?
+}
+
+/// Exports a prepared timeline session SQLite database directly to a complete UTF-8 CSV file.
+pub fn export_unified_timeline_session_csv_to_path(
+    session_db_path: &Path,
+    dest_path: &str,
+    quick_search: Option<&str>,
+    column_filters: Option<&[TimelineFilter]>,
+    sort_column: Option<&str>,
+    sort_desc: bool,
+) -> Result<TimelineExportResult, String> {
+    let dest_path = dest_path.to_string();
+    let dest = PathBuf::from(&dest_path);
+    let temp_path = dest.with_extension("tmp.csv");
+    if temp_path.exists() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    let conn = Connection::open(session_db_path)
+        .map_err(|e| format!("Failed to open session db: {e}"))?;
+
+    let (where_sql, params, order_sql) = build_session_query_clauses(
+        quick_search,
+        column_filters,
+        sort_column,
+        sort_desc,
+    );
+
+    let count_sql = format!("SELECT COUNT(*) FROM timeline_events {where_sql}");
+    let mut count_stmt = conn
+        .prepare(&count_sql)
+        .map_err(|e| format!("Prepare count error: {e}"))?;
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+    let expected_count: usize = count_stmt
+        .query_row(&param_refs[..], |r| r.get(0))
+        .map_err(|e| format!("Query count error: {e}"))?;
+
+    let select_sql = format!("{EVENT_EXPORT_SELECT_SQL} {where_sql} {order_sql}");
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(|e| format!("Prepare select error: {e}"))?;
+    let rows = stmt
+        .query_map(&param_refs[..], ExportRow::from_sql)
+        .map_err(|e| format!("Query error: {e}"))?;
+
+    let file = fs::File::create(&temp_path)
+        .map_err(|e| format!("Failed to create temp csv {}: {e}", temp_path.display()))?;
+    let mut writer = csv::WriterBuilder::new().from_writer(std::io::BufWriter::new(file));
+    writer
+        .write_record(event_export_headers("Raw Fields JSON"))
+        .map_err(|e| format!("Write CSV header error: {e}"))?;
+
+    let mut total_exported = 0;
+    for res in rows {
+        let ev = res.map_err(|e| format!("Read row error: {e}"))?;
+        total_exported += 1;
+        let _ = ev.ambiguous_cands;
+        writer
+            .write_record([
+                total_exported.to_string(),
+                ev.file_name,
+                ev.path,
+                ev.sheet_name,
+                ev.row_num.to_string(),
+                ev.source_record_num,
+                ev.archive_member,
+                ev.byte_offset,
+                ev.original_stamp,
+                ev.utc_text.unwrap_or_else(|| "—".to_string()),
+                ev.epoch_ms.map(|e| e.to_string()).unwrap_or_default(),
+                ev.ts_field,
+                ev.ts_status,
+                ev.applied_tz,
+                ev.user.unwrap_or_else(|| "—".to_string()),
+                ev.host.unwrap_or_else(|| "—".to_string()),
+                ev.action.unwrap_or_else(|| "—".to_string()),
+                ev.details.unwrap_or_else(|| "—".to_string()),
+                ev.mitre_tags.unwrap_or_else(|| "—".to_string()),
+                ev.matched_iocs,
+                if ev.time_status == 0 { "dated".to_string() } else { "undated / unresolved".to_string() },
+                ev.raw_json.unwrap_or_default(),
+            ])
+            .map_err(|e| format!("Write CSV row error: {e}"))?;
+    }
+
+    writer.flush().map_err(|e| format!("Flush CSV error: {e}"))?;
+    drop(writer);
+
+    if total_exported != expected_count {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Forensic completeness violation: expected {} matching events, but exported {}",
+            expected_count, total_exported
+        ));
+    }
+
+    fs::rename(&temp_path, &dest)
+        .map_err(|e| format!("Failed to rename {} to {}: {e}", temp_path.display(), dest.display()))?;
+
+    Ok(TimelineExportResult {
+        dest_path,
+        total_exported,
+        sheets_created: 1,
+        manifest_sheet: "None (CSV)".to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------

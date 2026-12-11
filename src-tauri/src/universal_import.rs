@@ -475,8 +475,13 @@ pub fn extract_normalized_fields(
     let mut norm_req_id = None;
 
     // Only canonical/recognized absolute event timestamps are normalized at
-    // ingestion. Naive fields remain untouched for examiner/source timezone rules.
-    if !raw_fields.get("stamp_status").is_some_and(|s| s.starts_with("unresolved") || s == "continuation_undated") {
+    // ingestion. Naive and ambiguous DST fields remain untouched for examiner/source rules.
+    if !raw_fields.get("stamp_status").is_some_and(|s| {
+        s.starts_with("unresolved")
+            || s == "continuation_undated"
+            || s == "ambiguous_dst"
+            || s == "nonexistent_dst"
+    }) {
         let policy = crate::intel::time::HuntTimePolicy::new(&crate::intel::time::HuntTimeRule::default()).expect("empty time policy");
         let preferred = ["timestamp", "norm_time", "timegenerated", "eventtime", "event_time", "event_timestamp", "@timestamp", "datetime", "date_time_utc_24hr", "time"];
         for wanted in preferred {
@@ -1821,21 +1826,74 @@ fn infer_host_timezone(source_path: &Path) -> Option<chrono_tz::Tz> {
     None
 }
 
-fn resolve_local_stamp(naive: NaiveDateTime, ctx: &LogStreamContext, explicit_offset: Option<i32>) -> Option<String> {
+enum LocalStampOutcome {
+    Resolved { utc: String, status: &'static str },
+    AmbiguousDst([String; 2]),
+    NonexistentDst,
+    UnresolvedLocal,
+}
+
+fn resolve_local_stamp_detailed(
+    naive: NaiveDateTime,
+    ctx: &LogStreamContext,
+    explicit_offset: Option<i32>,
+) -> LocalStampOutcome {
     if let Some(secs) = explicit_offset {
-        return FixedOffset::east_opt(secs)?.from_local_datetime(&naive).single()
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
+        return match FixedOffset::east_opt(secs).and_then(|o| o.from_local_datetime(&naive).single()) {
+            Some(dt) => LocalStampOutcome::Resolved {
+                utc: dt.with_timezone(&Utc).to_rfc3339(),
+                status: "explicit_offset",
+            },
+            None => LocalStampOutcome::UnresolvedLocal,
+        };
     }
     if let Some(tz) = ctx.host_timezone {
-        // Ambiguous and nonexistent DST times remain unresolved.
-        return tz.from_local_datetime(&naive).single()
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
+        return match tz.from_local_datetime(&naive) {
+            chrono::LocalResult::Single(dt) => LocalStampOutcome::Resolved {
+                utc: dt.with_timezone(&Utc).to_rfc3339(),
+                status: "host_zone_resolved",
+            },
+            chrono::LocalResult::Ambiguous(a, b) => LocalStampOutcome::AmbiguousDst([
+                a.with_timezone(&Utc).to_rfc3339(),
+                b.with_timezone(&Utc).to_rfc3339(),
+            ]),
+            chrono::LocalResult::None => LocalStampOutcome::NonexistentDst,
+        };
     }
     if let Some(secs) = ctx.default_offset_secs {
-        return FixedOffset::east_opt(secs)?.from_local_datetime(&naive).single()
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
+        return match FixedOffset::east_opt(secs).and_then(|o| o.from_local_datetime(&naive).single()) {
+            Some(dt) => LocalStampOutcome::Resolved {
+                utc: dt.with_timezone(&Utc).to_rfc3339(),
+                status: "host_zone_resolved",
+            },
+            None => LocalStampOutcome::UnresolvedLocal,
+        };
     }
-    None
+    LocalStampOutcome::UnresolvedLocal
+}
+
+fn apply_local_stamp_fields(
+    fields: &mut HashMap<String, String>,
+    outcome: LocalStampOutcome,
+) {
+    match outcome {
+        LocalStampOutcome::Resolved { utc, status } => {
+            fields.insert("timestamp".into(), utc);
+            fields.insert("stamp_status".into(), status.into());
+        }
+        LocalStampOutcome::AmbiguousDst(cands) => {
+            fields.insert("stamp_status".into(), "ambiguous_dst".into());
+            if let Ok(json) = serde_json::to_string(&cands) {
+                fields.insert("ambiguous_utc_candidates".into(), json);
+            }
+        }
+        LocalStampOutcome::NonexistentDst => {
+            fields.insert("stamp_status".into(), "nonexistent_dst".into());
+        }
+        LocalStampOutcome::UnresolvedLocal => {
+            fields.insert("stamp_status".into(), "unresolved_local".into());
+        }
+    }
 }
 
 fn decode_hex_proctitle(hex: &str) -> Option<String> {
@@ -1981,13 +2039,8 @@ fn parse_salt_minion_line(
         return false;
     };
     fields.insert("original_stamp".into(), ts_norm);
-    match resolve_local_stamp(naive, ctx, None) {
-        Some(ts) => {
-            fields.insert("timestamp".into(), ts);
-            fields.insert("stamp_status".into(), "host_zone_resolved".into());
-        }
-        None => { fields.insert("stamp_status".into(), "unresolved_local".into()); }
-    }
+    let outcome = resolve_local_stamp_detailed(naive, ctx, None);
+    apply_local_stamp_fields(fields, outcome);
 
     let mut remainder = rest;
     let mut brackets = Vec::new();
@@ -2045,7 +2098,9 @@ fn parse_web_access_line(line: &str, fields: &mut HashMap<String, String>) -> bo
             fields.insert("user".to_string(), (*u).to_string());
         }
     }
+    fields.insert("original_stamp".into(), ts_inner.trim().to_string());
     fields.insert("timestamp".to_string(), dt.with_timezone(&Utc).to_rfc3339());
+    fields.insert("stamp_status".into(), "explicit_offset".into());
 
     let after_ts = after_ts.trim_start();
     if let Some(rest_quote) = after_ts.strip_prefix('"') {
@@ -2205,8 +2260,57 @@ fn try_parse_leading_iso_or_split_timestamp<'a>(
     let naive = NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S"))
         .ok()?;
-    let utc = resolve_local_stamp(naive, ctx, explicit_offset);
+    let outcome = resolve_local_stamp_detailed(naive, ctx, explicit_offset);
+    let utc = match &outcome {
+        LocalStampOutcome::Resolved { utc, .. } => Some(utc.clone()),
+        _ => None,
+    };
+    let _ = outcome;
     Some((utc, original, explicit_offset, rest))
+}
+
+fn try_parse_leading_iso_or_split_outcome<'a>(
+    line: &'a str,
+    ctx: &LogStreamContext,
+) -> Option<(LocalStampOutcome, String, &'a str)> {
+    let (_, original, explicit_offset, rest) = try_parse_leading_iso_or_split_timestamp(line, ctx)?;
+    if let Some(secs) = explicit_offset {
+        if let Some(dt_utc) = parse_iso_explicit_with_offset(line, secs) {
+            return Some((
+                LocalStampOutcome::Resolved {
+                    utc: dt_utc,
+                    status: "explicit_offset",
+                },
+                original,
+                rest,
+            ));
+        }
+    }
+    let ts_part = original
+        .trim_end_matches(|c: char| !c.is_ascii_digit())
+        .replace(',', ".");
+    let mut ts_norm = ts_part;
+    if ts_norm.len() >= 10 && ts_norm.as_bytes()[4] == b'/' {
+        ts_norm.replace_range(4..5, "-");
+        ts_norm.replace_range(7..8, "-");
+    }
+    if ts_norm.len() >= 11 && ts_norm.as_bytes()[10] == b' ' {
+        ts_norm.replace_range(10..11, "T");
+    }
+    let naive_str = &ts_norm[..ts_norm.len().min(29)];
+    let naive = NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(naive_str, "%Y-%m-%dT%H:%M:%S"))
+        .ok()?;
+    Some((resolve_local_stamp_detailed(naive, ctx, explicit_offset), original, rest))
+}
+
+fn parse_iso_explicit_with_offset(line: &str, _secs: i32) -> Option<String> {
+    let end = line.find(|c: char| c.is_ascii_whitespace() && c != ' ').unwrap_or(line.len());
+    let candidate = &line[..end];
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&candidate.replace(',', ".")) {
+        return Some(dt.with_timezone(&Utc).to_rfc3339());
+    }
+    None
 }
 
 fn parse_redis_line(
@@ -2254,15 +2358,8 @@ fn parse_redis_line(
     fields.insert("pid".into(), pid_str.into());
     fields.insert("process".into(), "redis-server".into());
     fields.insert("original_stamp".into(), stamp_text);
-    match resolve_local_stamp(naive, ctx, None) {
-        Some(ts) => {
-            fields.insert("timestamp".into(), ts);
-            fields.insert("stamp_status".into(), "host_zone_resolved".into());
-        }
-        None => {
-            fields.insert("stamp_status".into(), "unresolved_local".into());
-        }
-    }
+    let outcome = resolve_local_stamp_detailed(naive, ctx, None);
+    apply_local_stamp_fields(fields, outcome);
     let msg: Vec<&str> = parts.collect();
     fields.insert("message".into(), msg.join(" "));
     fields.insert("norm_platform".into(), "Linux".into());
@@ -2354,8 +2451,41 @@ fn parse_syslog_line_with_ctx(
 ) -> bool {
     fields.insert("raw_line".to_string(), line.to_string());
 
-    // 1. `.bash_history` `#<epoch>` lines pair with the immediately following command line.
+    // 1. `.bash_history` `#<epoch>` and `.zsh_history` `: <epoch>:<elapsed>;<cmd>`
     if ctx.source_name.contains("bash_history") || ctx.source_name.contains("zsh_history") {
+        let is_zsh = ctx.source_name.contains("zsh_history");
+        if is_zsh {
+            if let Some(after_colon) = line.strip_prefix(':') {
+                if let Some((meta, cmd)) = after_colon.split_once(';') {
+                    if let Some((ep_raw, _elapsed)) = meta.trim().split_once(':') {
+                        let ep_str = ep_raw.trim();
+                        if (9..=13).contains(&ep_str.len()) && ep_str.bytes().all(|b| b.is_ascii_digit()) {
+                            if let Ok(val) = ep_str.parse::<i64>() {
+                                let ep = if ep_str.len() == 13 { val / 1000 } else { val };
+                                if let Some(dt) = Utc.timestamp_opt(ep, 0).single() {
+                                    let ts = dt.to_rfc3339();
+                                    fields.insert("original_stamp".into(), ep_str.to_string());
+                                    fields.insert("timestamp".into(), ts.clone());
+                                    fields.insert("stamp_status".into(), "recorded_epoch".into());
+                                    ctx.last_seen_timestamp = Some(ts);
+                                }
+                                fields.insert("command".into(), cmd.to_string());
+                                fields.insert("message".into(), cmd.to_string());
+                                if let Some(first_tok) = cmd.split_whitespace().next() {
+                                    fields.insert("process".into(), first_tok.to_string());
+                                }
+                                if ctx.source_path_lower.contains("/root/") || ctx.source_path_lower.contains("\\root\\") {
+                                    fields.insert("user".into(), "root".to_string());
+                                }
+                                fields.insert("norm_platform".into(), "Linux".into());
+                                fields.insert("norm_log_source".into(), "zsh_history".into());
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(after_hash) = line.strip_prefix('#') {
             let trimmed_digits = after_hash.trim();
             if (9..=13).contains(&trimmed_digits.len())
@@ -2374,7 +2504,9 @@ fn parse_syslog_line_with_ctx(
         if let Some(ep) = ctx.pending_bash_epoch.take() {
             if let Some(dt) = Utc.timestamp_opt(ep, 0).single() {
                 let ts = dt.to_rfc3339();
+                fields.insert("original_stamp".to_string(), ep.to_string());
                 fields.insert("timestamp".to_string(), ts.clone());
+                fields.insert("stamp_status".to_string(), "recorded_epoch".to_string());
                 ctx.last_seen_timestamp = Some(ts);
             }
         }
@@ -2387,7 +2519,7 @@ fn parse_syslog_line_with_ctx(
             fields.insert("user".to_string(), "root".to_string());
         }
         fields.insert("norm_platform".to_string(), "Linux".to_string());
-        fields.insert("norm_log_source".to_string(), "bash_history".to_string());
+        fields.insert("norm_log_source".to_string(), if is_zsh { "zsh_history" } else { "bash_history" }.to_string());
         return true;
     }
 
@@ -2407,18 +2539,34 @@ fn parse_syslog_line_with_ctx(
         return true;
     }
 
-    // A leading bracketed timestamp can belong to a non-HTTP log.
-    // Its explicit offset is independent of request or client-IP parsing.
-    if let Some((original, _rest)) = line.trim_start().strip_prefix('[')
+    // A leading bracketed timestamp can belong to a non-HTTP log (e.g. ModSecurity or Apache error.log).
+    // Its explicit offset or local timestamp is independent of request or client-IP parsing.
+    if let Some((original, rest)) = line.trim_start().strip_prefix('[')
         .and_then(|value| value.split_once(']'))
     {
-        if let Ok(dt) = DateTime::parse_from_str(original.trim(), "%d/%b/%Y:%H:%M:%S %z") {
+        let inner = original.trim();
+        if let Ok(dt) = DateTime::parse_from_str(inner, "%d/%b/%Y:%H:%M:%S %z")
+            .or_else(|_| DateTime::parse_from_str(inner, "%d/%b/%Y:%H:%M:%S%.f %z"))
+        {
             let utc = dt.with_timezone(&Utc).to_rfc3339();
-            fields.insert("original_stamp".into(), original.trim().to_string());
+            fields.insert("original_stamp".into(), inner.to_string());
             fields.insert("timestamp".into(), utc.clone());
             fields.insert("stamp_status".into(), "explicit_offset".into());
             fields.insert("message".into(), line.to_string());
             ctx.last_seen_timestamp = Some(utc);
+            return true;
+        }
+        if let Ok(naive) = NaiveDateTime::parse_from_str(inner, "%a %b %e %H:%M:%S%.f %Y")
+            .or_else(|_| NaiveDateTime::parse_from_str(inner, "%a %b %e %H:%M:%S %Y"))
+        {
+            fields.insert("original_stamp".into(), inner.to_string());
+            let outcome = resolve_local_stamp_detailed(naive, ctx, None);
+            apply_local_stamp_fields(fields, outcome);
+            if let Some(ts) = fields.get("timestamp") {
+                ctx.last_seen_timestamp = Some(ts.clone());
+            }
+            fields.insert("message".into(), rest.trim_start().to_string());
+            fields.insert("norm_platform".into(), "Linux".into());
             return true;
         }
     }
@@ -2440,16 +2588,11 @@ fn parse_syslog_line_with_ctx(
     }
 
     // 5. ISO-8601 or split `YYYY-MM-DD HH:MM:SS` (`messages`, `amazon-ssm-agent`, `mysqld`, `errors.log`)
-    if let Some((utc_ts, original, explicit_off, rest)) =
-        try_parse_leading_iso_or_split_timestamp(line, ctx)
-    {
+    if let Some((outcome, original, rest)) = try_parse_leading_iso_or_split_outcome(line, ctx) {
         fields.insert("original_stamp".into(), original);
-        if let Some(utc_ts) = utc_ts {
-            fields.insert("timestamp".into(), utc_ts.clone());
-            fields.insert("stamp_status".into(), if explicit_off.is_some() { "explicit_offset" } else { "host_zone_resolved" }.into());
-            ctx.last_seen_timestamp = Some(utc_ts);
-        } else {
-            fields.insert("stamp_status".into(), "unresolved_local".into());
+        apply_local_stamp_fields(fields, outcome);
+        if let Some(ts) = fields.get("timestamp") {
+            ctx.last_seen_timestamp = Some(ts.clone());
         }
 
         let mut tokens = rest.split_whitespace();

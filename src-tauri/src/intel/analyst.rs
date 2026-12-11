@@ -2009,7 +2009,7 @@ fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
         || lower.contains("first_seen")
 }
 
-fn is_access_timestamp_name(name: &str) -> bool {
+pub(crate) fn is_access_timestamp_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("access") || lower == "atime" || lower.ends_with("_atime")
 }
