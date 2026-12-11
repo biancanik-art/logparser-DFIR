@@ -2407,6 +2407,22 @@ fn parse_syslog_line_with_ctx(
         return true;
     }
 
+    // A leading bracketed timestamp can belong to a non-HTTP log.
+    // Its explicit offset is independent of request or client-IP parsing.
+    if let Some((original, _rest)) = line.trim_start().strip_prefix('[')
+        .and_then(|value| value.split_once(']'))
+    {
+        if let Ok(dt) = DateTime::parse_from_str(original.trim(), "%d/%b/%Y:%H:%M:%S %z") {
+            let utc = dt.with_timezone(&Utc).to_rfc3339();
+            fields.insert("original_stamp".into(), original.trim().to_string());
+            fields.insert("timestamp".into(), utc.clone());
+            fields.insert("stamp_status".into(), "explicit_offset".into());
+            fields.insert("message".into(), line.to_string());
+            ctx.last_seen_timestamp = Some(utc);
+            return true;
+        }
+    }
+
     // 4. Web server access logs (nginx / apache / tomcat)
     if parse_web_access_line(line, fields) {
         if let Some(ts) = fields.get("timestamp") {
@@ -2849,6 +2865,19 @@ mod tests {
 #[cfg(test)]
 mod linux_stamp_integrity_tests {
     use super::*;
+    #[test]
+    fn leading_bracket_timestamp_is_not_dependent_on_http_format() {
+        let mut ctx = LogStreamContext::for_path(Path::new("events.log"));
+        ctx.host_timezone = Some("Europe/Berlin".parse().unwrap());
+        let mut fields = HashMap::new();
+        let line = "[22/Nov/2026:19:41:25 -0500] 1795394485 203.0.113.42 59520 192.0.2.10 443";
+        assert!(parse_syslog_line_with_ctx(line, &mut ctx, &mut fields));
+        assert_eq!(fields.get("original_stamp").map(String::as_str), Some("22/Nov/2026:19:41:25 -0500"));
+        assert_eq!(fields.get("stamp_status").map(String::as_str), Some("explicit_offset"));
+        assert_eq!(fields.get("raw_line").map(String::as_str), Some(line));
+        assert_eq!(fields.get("timestamp").map(String::as_str), Some("2026-11-23T00:41:25+00:00"));
+        assert_ne!(fields.get("norm_log_source").map(String::as_str), Some("web-access"));
+    }
     #[test]
     fn local_times_use_event_date_and_unresolved_times_stay_unresolved() {
         let mut ctx = LogStreamContext::for_path(Path::new("messages"));

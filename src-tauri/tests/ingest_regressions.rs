@@ -610,3 +610,217 @@ fn binary_string_filter_drops_compressed_noise_and_keeps_iocs() {
         .unwrap();
     assert_eq!(noise, 0);
 }
+
+#[test]
+fn hunt_date_only_bracket_dst_provenance_and_ioc_exports() {
+    use calamine::{open_workbook, Data, Reader, Xlsx};
+    use log_parser_lib::commands::FileTarget;
+    use log_parser_lib::intel::time::HuntTimeRule;
+    use log_parser_lib::timeline_session::{
+        export_unified_timeline_session_xlsx_to_path, prepare_timeline_session_headless,
+        TimelineQuerySpec,
+    };
+    use std::collections::HashMap;
+
+    let dir = temp_dir("hunt_validation_e2e");
+
+    // 1. modsec_audit.log.1 with bracketed explicit-offset timestamp + undated lines + IOCs
+    let modsec_path = dir.join("modsec_audit.log.1");
+    std::fs::write(
+        &modsec_path,
+        "---ozsJFQka---A--\n\
+         [20/Nov/2026:13:13:40 -0500] 1795198420 198.51.100.77 55856 10.0.0.165 443\n\
+         GET /api/evil-c2.example HTTP/1.1\n",
+    )
+    .unwrap();
+
+    // 2. syslog with local normal stamp, ambiguous DST fall-back stamp (2026-11-01 01:30:00 America/New_York), and undated IOC line
+    let syslog_path = dir.join("syslog_dst.log");
+    std::fs::write(
+        &syslog_path,
+        "2026-11-20 14:00:00 app1 sshd[10]: normal local login\n\
+         2026-11-01 01:30:00 app1 sshd[11]: ambiguous dst fallback\n\
+         continuation without timestamp 198.51.100.77\n",
+    )
+    .unwrap();
+
+    // 3. tar.gz archive with nested log preserving archive_member & source_record_num
+    let archive_path = dir.join("bundle.tar.gz");
+    {
+        let f = std::fs::File::create(&archive_path).unwrap();
+        let enc = GzEncoder::new(f, Compression::default());
+        let mut tar_builder = tar::Builder::new(enc);
+        let payload = b"2026-11-20T18:30:00Z root sshd: archive hit 198.51.100.77\n";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tar_builder
+            .append_data(&mut hdr, "nested/audit.log", &payload[..])
+            .unwrap();
+        let enc = tar_builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+
+    // 4. multi-timestamp CSV verifying multi-field timestamp discovery
+    let fse_path = dir.join("fse.csv");
+    std::fs::write(
+        &fse_path,
+        "path,accesstime,modificationtime,lastchangetime\n\
+         /etc/cron.d/backdoor,2026-11-20T18:00:00Z,2026-11-20T18:05:00Z,2026-11-20T18:05:00Z\n",
+    )
+    .unwrap();
+
+    let mut targets = Vec::new();
+    for p in [&modsec_path, &syslog_path, &archive_path, &fse_path] {
+        let sheets = tabular_import::list_sheet_names(p).unwrap();
+        for sheet in sheets {
+            let safe = sheet.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let cache_db = dir.join(format!("{}_{}.sqlite3", p.file_name().unwrap().to_string_lossy(), safe));
+            tabular_import::import_into_db(p, &sheet, &cache_db, |_, _| {}).unwrap();
+            targets.push(FileTarget {
+                path: p.to_string_lossy().to_string(),
+                sheet: Some(sheet),
+                cache_db_path: Some(cache_db.to_string_lossy().to_string()),
+            });
+        }
+    }
+
+    // Pipeline A: Bounded date-only hunt (NO IOCs), workspace timezone = Asia/Tokyo
+    // Source override for syslog_dst.log = America/New_York (where 2026-11-01 01:30:00 is ambiguous DST!)
+    let mut source_rules = HashMap::new();
+    source_rules.insert(
+        syslog_path.to_string_lossy().to_string(),
+        HuntTimeRule {
+            timezone: Some("America/New_York".to_string()),
+            date_convention: None,
+            year: Some(2026),
+        },
+    );
+    let spec_date_only = TimelineQuerySpec {
+        targets: targets.clone(),
+        indicators: vec![],
+        from_epoch: Some(chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z").unwrap().timestamp_millis()),
+        to_epoch: Some(chrono::DateTime::parse_from_rfc3339("2026-11-21T23:59:59Z").unwrap().timestamp_millis()),
+        quick_search: None,
+        column_filters: vec![],
+        include_undated: true, // backend must still exclude undated on bounded date-only hunts
+        sort_column: None,
+        sort_desc: false,
+        time_rule: HuntTimeRule {
+            timezone: Some("Asia/Tokyo".to_string()),
+            date_convention: None,
+            year: Some(2026),
+        },
+        source_time_rules: source_rules,
+        match_any_timestamp_field: true,
+        include_access_time: true,
+        hide_benign_noise: false,
+        fse_high_risk_only: false,
+    };
+
+    let sess_a_db = dir.join("sess_date_only.db");
+    let build_a = prepare_timeline_session_headless(&spec_date_only, "sess_a", &sess_a_db).unwrap();
+    // Dated matches: modsec bracket line (1) + syslog valid local (1) + archive entry (1) + fse.csv (1) = 4
+    assert_eq!(build_a.total_matches, 4, "bounded date-only hunt must keep only the 4 dated rows");
+    assert_eq!(build_a.undated_matches, 0, "date-only hunt must retain 0 undated rows");
+    let total_excluded_a: usize = build_a.source_time_coverage.iter().map(|s| s.unresolved_excluded).sum();
+    // Excluded undated/unresolved: modsec 2 lines + syslog ambiguous DST (1) + syslog undated (1) = 4
+    assert_eq!(total_excluded_a, 4, "must report all 4 excluded undated/ambiguous-DST rows");
+
+    // Verify exact UTC conversion independent of Asia/Tokyo workspace TZ & verify ambiguous DST stayed excluded
+    let conn_a = rusqlite::Connection::open(&sess_a_db).unwrap();
+    let modsec_utc: String = conn_a
+        .query_row(
+            "SELECT utc_text FROM timeline_events WHERE file_name='modsec_audit.log.1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(modsec_utc, "2026-11-20T18:13:40Z");
+
+    let syslog_utcs: Vec<String> = {
+        let mut st = conn_a
+            .prepare("SELECT utc_text FROM timeline_events WHERE file_name='syslog_dst.log'")
+            .unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(syslog_utcs, vec!["2026-11-20T19:00:00Z".to_string()]);
+
+    // Verify provenance (archive_member, source_record_num, original_stamp)
+    let arch_raw: String = conn_a
+        .query_row(
+            "SELECT raw_fields_json FROM timeline_events WHERE file_name='bundle.tar.gz'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(arch_raw.contains("\"archive_member\":\"[0]nested/audit.log\""), "raw={arch_raw}");
+    assert!(arch_raw.contains("\"source_record_num\":\"1\""), "raw={arch_raw}");
+
+    let xlsx_a = dir.join("date_only.xlsx");
+    export_unified_timeline_session_xlsx_to_path(&sess_a_db, xlsx_a.to_str().unwrap(), None, None, None, false).unwrap();
+
+    let mut wb_a: Xlsx<_> = open_workbook(&xlsx_a).unwrap();
+    let names_a = wb_a.sheet_names().to_vec();
+    assert!(names_a.contains(&"MASTER TIMELINE".to_string()));
+    assert!(names_a.contains(&"MANIFEST".to_string()));
+    assert!(names_a.contains(&"SOURCE COVERAGE".to_string()));
+    assert!(names_a.contains(&"UTC COVERAGE".to_string()));
+    assert!(names_a.contains(&"HUNT PARAMETERS".to_string()));
+    assert!(!names_a.contains(&"IOC SEARCH RESULTS".to_string()));
+
+    let utc_cov = wb_a.worksheet_range("UTC COVERAGE").unwrap();
+    assert_eq!(utc_cov.get_value((0, 8)), Some(&Data::String("Unresolved excluded".to_string())));
+
+    let manifest_a = wb_a.worksheet_range("MANIFEST").unwrap();
+    let excluded_row = manifest_a.rows().find(|r| r.first() == Some(&Data::String("Excluded Undated Events".to_string())));
+    assert_eq!(excluded_row.and_then(|r| r.get(1)), Some(&Data::String("4".to_string())));
+
+    let params_a = wb_a.worksheet_range("HUNT PARAMETERS").unwrap();
+    let has_effective_false = params_a.rows().any(|r| {
+        r.first() == Some(&Data::String("includeUndatedEffective [1]".to_string()))
+            && r.get(1) == Some(&Data::String("false".to_string()))
+    });
+    assert!(has_effective_false, "HUNT PARAMETERS must record includeUndatedEffective=false");
+
+    // Pipeline B: Case-wide IOC hunt with synthetic known indicators
+    let spec_ioc = TimelineQuerySpec {
+        targets,
+        indicators: vec!["198.51.100.77".to_string(), "evil-c2.example".to_string()],
+        from_epoch: None,
+        to_epoch: None,
+        quick_search: None,
+        column_filters: vec![],
+        include_undated: true,
+        sort_column: None,
+        sort_desc: false,
+        time_rule: HuntTimeRule {
+            timezone: Some("Asia/Tokyo".to_string()),
+            date_convention: None,
+            year: Some(2026),
+        },
+        source_time_rules: HashMap::new(),
+        match_any_timestamp_field: true,
+        include_access_time: true,
+        hide_benign_noise: false,
+        fse_high_risk_only: false,
+    };
+
+    let sess_b_db = dir.join("sess_ioc.db");
+    let build_b = prepare_timeline_session_headless(&spec_ioc, "sess_b", &sess_b_db).unwrap();
+    // 198.51.100.77 hits modsec (dated), syslog (undated), bundle.tar.gz (dated); evil-c2.example hits modsec (undated) => 4 rows
+    assert_eq!(build_b.total_matches, 4);
+    assert_eq!(build_b.undated_matches, 2);
+    assert_eq!(build_b.indicator_results.len(), 2);
+
+    let xlsx_b = dir.join("ioc_hunt.xlsx");
+    export_unified_timeline_session_xlsx_to_path(&sess_b_db, xlsx_b.to_str().unwrap(), None, None, None, false).unwrap();
+    let mut wb_b: Xlsx<_> = open_workbook(&xlsx_b).unwrap();
+    let names_b = wb_b.sheet_names().to_vec();
+    assert!(names_b.contains(&"IOC SEARCH RESULTS".to_string()));
+    assert!(names_b.contains(&"HUNT PARAMETERS".to_string()));
+    assert!(names_b.contains(&"UTC COVERAGE".to_string()));
+    let ioc_sheet = wb_b.worksheet_range("IOC SEARCH RESULTS").unwrap();
+    assert_eq!(ioc_sheet.height(), 3); // header + 2 indicators
+}

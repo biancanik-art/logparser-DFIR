@@ -7322,7 +7322,7 @@
     showProgress("Building complete case-wide IOC timeline...", 0.4);
     const filterOpts = getTimelineFilterOptions();
     const built = await invoke("prepare_unified_timeline_query", { spec: {
-      targets: files, indicators, fromEpoch, toEpoch, includeUndated: true,
+      targets: files, indicators, fromEpoch, toEpoch, includeUndated: indicators.length > 0 || (fromEpoch == null && toEpoch == null),
       timeRule: getHuntTimeRule(),
       sourceTimeRules: Object.fromEntries(huntSourceTimeRules),
       matchAnyTimestampField: document.getElementById("hunt-any-timestamp")?.checked ?? true,
@@ -7342,7 +7342,8 @@
       sessionId: built.sessionId, coverageStatus: built.coverageStatus};
     await loadHuntSessionPage(1);
     const errorCount = (built.sourceErrors || []).length;
-    crossSearchStatus.textContent = `Hunt complete: ${built.totalMatches} matching records; ${built.undatedMatches || 0} undated/unresolved (not confirmed inside the window). ${built.successfulSources}/${built.totalSources} sources processed. Coverage: ${built.coverageStatus}; ${errorCount} source warnings/errors. ${built.heuristicallyFilteredRows || 0} rows excluded by explicitly selected date-only filters.`;
+    const excludedUndated = (built.sourceTimeCoverage || []).reduce((acc, s) => acc + (s.unresolvedExcluded || 0), 0);
+    crossSearchStatus.textContent = `Hunt complete: ${built.totalMatches} matching records; ${built.undatedMatches || 0} undated/unresolved retained; ${excludedUndated} undated/unresolved excluded. ${built.successfulSources}/${built.totalSources} sources processed. Coverage: ${built.coverageStatus}; ${errorCount} source warnings/errors. ${built.heuristicallyFilteredRows || 0} rows excluded by explicitly selected date-only filters.`;
     const huntingBar = document.getElementById("hunting-actions-bar");
     const huntingTitle = document.getElementById("hunting-findings-title");
     if (huntingBar && huntingTitle) {
@@ -7366,7 +7367,7 @@
     if (errorCount) crossSearchResults.appendChild(coverage);
     const timeCoverage = document.createElement("pre");
     timeCoverage.style.whiteSpace = "pre-wrap";
-    timeCoverage.textContent = (built.sourceTimeCoverage || []).map(s => `${s.sourcePath} [${s.sheet || ""}] — default timezone: ${s.timezone || "none"}; dated: ${s.datedMatches}; unresolved: ${s.unresolvedMatches}; timestamp fields: ${(s.timestampFields || []).join(", ")}`).join("\n");
+    timeCoverage.textContent = (built.sourceTimeCoverage || []).map(s => `${s.sourcePath} [${s.sheet || ""}] — default timezone: ${s.timezone || "none"}; dated: ${s.datedMatches}; unresolved retained: ${s.unresolvedMatches}; unresolved excluded: ${s.unresolvedExcluded || 0}; timestamp fields: ${(s.timestampFields || []).join(", ")}`).join("\n");
     crossSearchResults.appendChild(timeCoverage);
     const summary = document.createElement("pre");
     summary.style.whiteSpace = "pre-wrap";

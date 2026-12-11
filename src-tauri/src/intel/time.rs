@@ -1156,6 +1156,8 @@ fn parse_explicit_offset(value: &str) -> Option<DateTime<Utc>> {
         "%m/%d/%Y %I:%M:%S %p %z",
         "%d/%m/%Y %I:%M:%S %p %:z",
         "%d/%m/%Y %I:%M:%S %p %z",
+        "%d/%b/%Y:%H:%M:%S %z",
+        "%d/%b/%Y:%H:%M:%S%.f %z",
     ];
     FORMATS.iter().find_map(|format| {
         DateTime::parse_from_str(value, format)

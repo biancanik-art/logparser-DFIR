@@ -141,6 +141,8 @@ pub struct SourceTimeCoverage {
     pub timestamp_fields: Vec<String>,
     pub dated_matches: usize,
     pub unresolved_matches: usize,
+    #[serde(default)]
+    pub unresolved_excluded: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +301,26 @@ pub fn prepare_timeline_session_core(
     session_id: &str,
     session_db_path: &Path,
 ) -> Result<TimelineBuildResult, String> {
+    prepare_timeline_session_with_progress(spec, session_id, session_db_path, |progress| {
+        let _ = app.emit("timeline-build-progress", progress);
+    })
+}
+
+/// Headless entry point for preparing a timeline session without requiring a Tauri AppHandle.
+pub fn prepare_timeline_session_headless(
+    spec: &TimelineQuerySpec,
+    session_id: &str,
+    session_db_path: &Path,
+) -> Result<TimelineBuildResult, String> {
+    prepare_timeline_session_with_progress(spec, session_id, session_db_path, |_| {})
+}
+
+fn prepare_timeline_session_with_progress<F: Fn(TimelineBuildProgress)>(
+    spec: &TimelineQuerySpec,
+    session_id: &str,
+    session_db_path: &Path,
+    emit_progress: F,
+) -> Result<TimelineBuildResult, String> {
     let start_time = Instant::now();
     clear_session_cancellation(session_id);
 
@@ -435,7 +457,7 @@ pub fn prepare_timeline_session_core(
         let mut time_coverage = SourceTimeCoverage {
             source_path: target.path.clone(), sheet: sheet_name.clone(), timezone: source_rule.timezone.clone(),
             date_convention: source_rule.date_convention.clone(), examiner_year: source_rule.year,
-            timestamp_fields: timestamp_fields.clone(), dated_matches: 0, unresolved_matches: 0,
+            timestamp_fields: timestamp_fields.clone(), dated_matches: 0, unresolved_matches: 0, unresolved_excluded: 0,
         };
 
         let candidate_rows = match find_candidate_rows_complete(&source_conn, &columns, &clean_indicators) {
@@ -560,6 +582,12 @@ pub fn prepare_timeline_session_core(
                         ev.raw_fields.insert("hunt_timestamp_status".into(), "unresolved_or_absent".into());
                     }
                     let epoch = ev.epoch_ms;
+                    // Undated artifacts cannot satisfy a bounded date-only query.
+                    if epoch.is_none() && (!spec.include_undated || (clean_indicators.is_empty()
+                        && (spec.from_epoch.is_some() || spec.to_epoch.is_some()))) {
+                        time_coverage.unresolved_excluded += 1;
+                        continue;
+                    }
                     // If time bounds are requested, evaluate here
                     if let Some(from_ep) = spec.from_epoch {
                         if let Some(ep) = epoch {
@@ -659,7 +687,7 @@ pub fn prepare_timeline_session_core(
                 "correlating".to_string()
             },
         };
-        let _ = app.emit("timeline-build-progress", progress);
+        emit_progress(progress);
     }
 
     let coverage_status = if source_errors.is_empty() && successful_sources == total_sources {
@@ -682,6 +710,25 @@ pub fn prepare_timeline_session_core(
     session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('indicator_results', ?1)",
         [serde_json::to_string(&indicator_results).map_err(|e| e.to_string())?])
         .map_err(|e| format!("Persist indicator results: {e}"))?;
+    let unresolved_excluded_total: usize = source_time_coverage.iter().map(|s| s.unresolved_excluded).sum();
+    let requested = serde_json::json!({
+        "fromEpochMs": spec.from_epoch, "toEpochMs": spec.to_epoch,
+        "indicators": &clean_indicators,
+        "workspaceTimeRule": &spec.time_rule,
+        "sourceTimeRules": &spec.source_time_rules,
+        "matchAnyTimestampField": spec.match_any_timestamp_field,
+        "includeAccessTime": spec.include_access_time,
+        "includeUndatedRequested": spec.include_undated,
+        "includeUndatedEffective": spec.include_undated && (!clean_indicators.is_empty() || (spec.from_epoch.is_none() && spec.to_epoch.is_none())),
+        "hideBenignNoiseRequested": spec.hide_benign_noise,
+        "fseHighRiskOnlyRequested": spec.fse_high_risk_only,
+        "heuristicallyFilteredRows": heuristically_filtered_rows,
+        "unresolvedExcludedTotal": unresolved_excluded_total,
+        "sourceCount": total_sources,
+    });
+    session_conn.execute("INSERT OR REPLACE INTO session_metadata VALUES ('hunt_parameters', ?1)",
+        [serde_json::to_string(&requested).map_err(|e| e.to_string())?])
+        .map_err(|e| format!("Persist hunt parameters: {e}"))?;
     let snapshot_id = format!(
         "snap_{:x}",
         SystemTime::now()
@@ -1116,21 +1163,44 @@ pub async fn export_unified_timeline_session_xlsx(
 ) -> Result<TimelineExportResult, String> {
     let session_db_path = get_session_db_path(&app, &session_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let dest = PathBuf::from(&dest_path);
-        let temp_path = dest.with_extension("tmp.xlsx");
-        if temp_path.exists() {
-            let _ = fs::remove_file(&temp_path);
-        }
-
-        let conn = Connection::open(&session_db_path)
-            .map_err(|e| format!("Failed to open session db: {e}"))?;
-
-        let (where_sql, params, order_sql) = build_session_query_clauses(
+        export_unified_timeline_session_xlsx_to_path(
+            &session_db_path,
+            &dest_path,
             quick_search.as_deref(),
             column_filters.as_deref(),
             sort_column.as_deref(),
             sort_desc.unwrap_or(false),
-        );
+        )
+    })
+    .await
+    .map_err(|e| format!("Export XLSX task join error: {e}"))?
+}
+
+/// Exports a prepared timeline session SQLite database directly to an `.xlsx` workbook.
+pub fn export_unified_timeline_session_xlsx_to_path(
+    session_db_path: &Path,
+    dest_path: &str,
+    quick_search: Option<&str>,
+    column_filters: Option<&[TimelineFilter]>,
+    sort_column: Option<&str>,
+    sort_desc: bool,
+) -> Result<TimelineExportResult, String> {
+    let dest_path = dest_path.to_string();
+    let dest = PathBuf::from(&dest_path);
+    let temp_path = dest.with_extension("tmp.xlsx");
+    if temp_path.exists() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    let conn = Connection::open(session_db_path)
+        .map_err(|e| format!("Failed to open session db: {e}"))?;
+
+    let (where_sql, params, order_sql) = build_session_query_clauses(
+        quick_search,
+        column_filters,
+        sort_column,
+        sort_desc,
+    );
 
         // Count expected rows
         let count_sql = format!("SELECT COUNT(*) FROM timeline_events {where_sql}");
@@ -1320,11 +1390,16 @@ pub async fn export_unified_timeline_session_xlsx(
             .unwrap_or_else(|_| "[]".into());
         let source_counts: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_counts'", [], |r| r.get(0))
             .unwrap_or_else(|_| "{}".into());
+        let time_json: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_time_coverage'", [], |r| r.get(0))
+            .map_err(|e| format!("Read timestamp coverage: {e}"))?;
+        let time_coverage: Vec<SourceTimeCoverage> = serde_json::from_str(&time_json).map_err(|e| e.to_string())?;
+        let unresolved_excluded_total: usize = time_coverage.iter().map(|s| s.unresolved_excluded).sum();
         let manifest_meta = [
             ("Export Type", "logparser-DFIR Complete Master Timeline"),
             ("Application Version", env!("CARGO_PKG_VERSION")),
             ("Expected Matching Events", &expected_count.to_string()),
             ("Total Exported Events", &total_exported.to_string()),
+            ("Excluded Undated Events", &unresolved_excluded_total.to_string()),
             ("Sheets Created", &current_sheet_num.to_string()),
             ("Forensic Coverage Status", coverage.as_str()),
             ("Source Coverage Note", "Export count applies to the session, not proof that every original artifact was parsed."),
@@ -1380,12 +1455,9 @@ pub async fn export_unified_timeline_session_xlsx(
             coverage_sheet.write_string(r, 2, &err.error_message).map_err(|e| e.to_string())?;
             r += 1;
         }
-        let time_json: String = conn.query_row("SELECT value FROM session_metadata WHERE key='source_time_coverage'", [], |r| r.get(0))
-            .map_err(|e| format!("Read timestamp coverage: {e}"))?;
-        let time_coverage: Vec<SourceTimeCoverage> = serde_json::from_str(&time_json).map_err(|e| e.to_string())?;
         let time_sheet = workbook.add_worksheet();
         time_sheet.set_name("UTC COVERAGE").map_err(|e| e.to_string())?;
-        let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields"];
+        let headers = ["Source path","Sheet","Fallback timezone","Date order","Examiner year","Dated hits","Unresolved hits","Timestamp fields","Unresolved excluded"];
         for (i,h) in headers.iter().enumerate() { time_sheet.write_string(0,i as u16,*h).map_err(|e| e.to_string())?; }
         for (i,s) in time_coverage.iter().enumerate() {
             let r = (i+1) as u32;
@@ -1397,6 +1469,30 @@ pub async fn export_unified_timeline_session_xlsx(
             time_sheet.write_number(r,5,s.dated_matches as f64).map_err(|e| e.to_string())?;
             time_sheet.write_number(r,6,s.unresolved_matches as f64).map_err(|e| e.to_string())?;
             time_sheet.write_string(r,7,s.timestamp_fields.join(", ")).map_err(|e| e.to_string())?;
+            time_sheet.write_number(r,8,s.unresolved_excluded as f64).map_err(|e| e.to_string())?;
+        }
+        let parameters: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+            "SELECT value FROM session_metadata WHERE key='hunt_parameters'", [], |r| r.get(0)
+        )).map_err(|e| format!("Read hunt parameters: {e}"))?;
+        let parameter_sheet = workbook.add_worksheet();
+        parameter_sheet.set_name("HUNT PARAMETERS").map_err(|e| e.to_string())?;
+        parameter_sheet.write_string(0,0,"Parameter").map_err(|e| e.to_string())?;
+        parameter_sheet.write_string(0,1,"Value (JSON; split into numbered parts where needed)").map_err(|e| e.to_string())?;
+        let mut parameter_row = 1u32;
+        if let Some(json) = parameters {
+            let values: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            for (key, value) in values {
+                let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+                let chars: Vec<char> = text.chars().collect();
+                for (i, chunk) in chars.chunks(12000).enumerate() {
+                    let part: String = chunk.iter().collect();
+                    parameter_sheet.write_string(parameter_row,0,format!("{key} [{}]",i+1)).map_err(|e| e.to_string())?;
+                    parameter_sheet.write_string(parameter_row,1,part).map_err(|e| e.to_string())?;
+                    parameter_row += 1;
+                }
+            }
+        } else {
+            parameter_sheet.write_string(parameter_row,0,"Unavailable for this older session").map_err(|e| e.to_string())?;
         }
         if let Ok(ind_json) = conn.query_row("SELECT value FROM session_metadata WHERE key='indicator_results'", [], |r| r.get::<_, String>(0)) {
             if let Ok(ind_results) = serde_json::from_str::<Vec<BatchIndicatorResult>>(&ind_json) {
@@ -1433,9 +1529,6 @@ pub async fn export_unified_timeline_session_xlsx(
             sheets_created: current_sheet_num,
             manifest_sheet: "MANIFEST".to_string(),
         })
-    })
-    .await
-    .map_err(|e| format!("Export XLSX task join error: {e}"))?
 }
 
 #[tauri::command]
