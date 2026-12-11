@@ -16,6 +16,13 @@ pub mod universal_export;
 pub mod timeline_session;
 pub mod universal_import;
 
+// Link the tauri_build Windows resource (containing the Common-Controls v6.0
+// manifest required by `TaskDialogIndirect`) into `cargo test --lib` as well,
+// since Cargo's `rustc-link-arg-tests` only applies to integration test bins.
+#[cfg(all(test, target_os = "windows"))]
+#[link(name = "resource")]
+extern "C" {}
+
 #[cfg(not(test))]
 use commands::AppState;
 #[cfg(not(test))]

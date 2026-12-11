@@ -1999,6 +1999,8 @@ fn is_candidate_timestamp_column(col: &ColumnMeta) -> bool {
         || lower.contains("accessed")
         || lower.contains("lastchange")
         || lower.contains("last_change")
+        || lower.contains("recordchange")
+        || lower.contains("record_change")
         || lower.contains("changed")
         || lower.contains("lastwrite")
         || lower.contains("lastrun")

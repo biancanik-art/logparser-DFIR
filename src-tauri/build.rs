@@ -16,9 +16,18 @@ fn main() {
     tauri_build::build();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if let Ok(out_dir) = std::env::var("OUT_DIR") {
-            let res_lib = std::path::Path::new(&out_dir).join("libresource.a");
-            if res_lib.exists() {
-                println!("cargo:rustc-link-arg-tests={}", res_lib.display());
+            let out_path = std::path::Path::new(&out_dir);
+            println!("cargo:rustc-link-search=native={out_dir}");
+            // tauri_build emits `rustc-link-arg-bins` for the compiled Windows resource
+            // object/res file (`libresource.a` on GNU, `resource.lib` on MSVC), but leaves
+            // integration tests without the Common-Controls v6.0 manifest needed by
+            // `TaskDialogIndirect` in `comctl32.dll`.
+            for candidate in ["libresource.a", "resource.lib"] {
+                let res_lib = out_path.join(candidate);
+                if res_lib.exists() {
+                    println!("cargo:rustc-link-arg-tests={}", res_lib.display());
+                    break;
+                }
             }
         }
     }

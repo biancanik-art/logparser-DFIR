@@ -27,6 +27,15 @@ INITIAL_RETRY_DELAY_SECONDS = 2
 
 RESOURCES = (
     {
+        "label": "Qwen2.5 tokenizer",
+        "filename": "qwen2.5-1.5b-instruct-tokenizer.json",
+        "url": (
+            "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/"
+            "989aa7980e4cf806f80c7fef2b1adb7bc71aa306/tokenizer.json"
+        ),
+        "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+    },
+    {
         "label": "all-MiniLM-L6-v2 semantic-search model",
         "filename": "all-minilm-l6-v2-model.safetensors",
         "url": (

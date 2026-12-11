@@ -53,15 +53,15 @@ jobs:
           path: |
             src-tauri/resources/models
             src-tauri/resources/llama-cpp-runtime
-          key: offline-ai-runtime-${{ matrix.runtime }}-b12080-minilm-53aa5117-be50c362-953f9c0d
+          key: offline-ai-runtime-${{ matrix.runtime }}-b12080-minilm-53aa5117-be50c362-953f9c0d-qwen-c0382117
       - run: python scripts/fetch_llm_resources.py
       - run: python scripts/fetch_llama_runtime.py --platform ${{ matrix.runtime }}
       - name: Compile Rust library tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run
-      - name: Run Rust integration tests (Windows)
+      - name: Run Rust library and integration tests (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --manifest-path src-tauri/Cargo.toml --test analyst_evaluation_e2e --test fixture_e2e --test ingest_regressions --test universal_dfir_tests --test agent_sentinel_e2e
+        run: cargo test --manifest-path src-tauri/Cargo.toml --tests --lib
       - name: Run Rust tests (Linux)
         if: runner.os == 'Linux'
         run: cargo test --manifest-path src-tauri/Cargo.toml --tests --lib
