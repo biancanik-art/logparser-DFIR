@@ -103,6 +103,13 @@ pub fn import_delimited_into_db(
     let mut conn = db::open(db_path)?;
     db::set_import_pragmas(&conn)?;
     db::create_schema(&conn, &columns)?;
+    // Positions refer to the decoded CSV stream, not compressed file offsets.
+    conn.execute_batch("CREATE TABLE _source_record_locations (
+        row_num INTEGER PRIMARY KEY,
+        record_num INTEGER NOT NULL,
+        line_num INTEGER NOT NULL,
+        byte_offset INTEGER NOT NULL
+    )")?;
 
     let col_idents: Vec<String> = columns
         .iter()
@@ -127,6 +134,7 @@ pub fn import_delimited_into_db(
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(&insert_sql)?;
+            let mut location = tx.prepare("INSERT INTO _source_record_locations VALUES (?1,?2,?3,?4)")?;
             let mut in_batch = 0u64;
             while in_batch < BATCH_SIZE {
                 let Some(record) = records.next() else {
@@ -147,6 +155,9 @@ pub fn import_delimited_into_db(
                 let param_refs: Vec<&dyn rusqlite::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
                 stmt.execute(param_refs.as_slice())?;
+                if let Some(pos) = record.position() {
+                    location.execute(rusqlite::params![row_num, i64::try_from(pos.record()+1)?, i64::try_from(pos.line())?, i64::try_from(pos.byte())?])?;
+                }
                 in_batch += 1;
             }
         }
@@ -180,6 +191,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn csv_records_preserve_physical_line_and_decoded_offset() {
+        let dir = temp_dir("provenance");
+        let path = dir.join("evidence.csv");
+        let cache = dir.join("cache.db");
+        let data = b"Account,Message\nalice,\"first\nsecond\"\nbob,last\n";
+        std::fs::write(&path,data).unwrap();
+        import_into_db(&path,&cache,|_,_|{}).unwrap();
+        let conn = db::open(&cache).unwrap();
+        let (record,line,offset):(i64,i64,i64) = conn.query_row("SELECT record_num,line_num,byte_offset FROM _source_record_locations WHERE row_num=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((record,line,offset),(2,2,16));
+        let (record,line,offset):(i64,i64,i64) = conn.query_row("SELECT record_num,line_num,byte_offset FROM _source_record_locations WHERE row_num=2",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((record,line),(3,4));
+        assert!(data[offset as usize..].starts_with(b"bob,last"));
     }
 
     #[test]

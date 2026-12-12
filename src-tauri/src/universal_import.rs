@@ -2595,6 +2595,14 @@ fn parse_syslog_line_with_ctx(
             ctx.last_seen_timestamp = Some(ts.clone());
         }
 
+        // Zabbix application logs do not have a syslog host/process prefix.
+        // "check 'vfs.file.contents[...]' is not supported" is the message.
+        if ctx.source_name.to_ascii_lowercase().contains("zabbix") {
+            fields.insert("message".into(), rest.to_string());
+            fields.insert("norm_log_source".into(), "zabbix".into());
+            return true;
+        }
+
         let mut tokens = rest.split_whitespace();
         let first = tokens.next();
         if let Some(tok) = first {
@@ -3008,6 +3016,20 @@ mod tests {
 #[cfg(test)]
 mod linux_stamp_integrity_tests {
     use super::*;
+    #[test]
+    fn zabbix_check_message_is_not_a_hostname() {
+        let mut ctx = LogStreamContext::for_path(Path::new("zabbix_agent2.log"));
+        ctx.host_timezone = Some("America/New_York".parse().unwrap());
+        let mut fields = HashMap::new();
+        let message = "check 'vfs.file.contents[\"/sys/class/net/eth0/speed\"]' is not supported: Cannot read from file";
+        let line = format!("2026/11/22 12:15:43.001256 {message}");
+        assert!(parse_syslog_line_with_ctx(&line,&mut ctx,&mut fields));
+        assert_eq!(fields.get("message").map(String::as_str),Some(message));
+        assert!(!fields.contains_key("hostname"));
+        assert!(!fields.contains_key("process"));
+        assert_eq!(fields.get("norm_log_source").map(String::as_str),Some("zabbix"));
+        assert_eq!(fields.get("timestamp").map(String::as_str),Some("2026-11-22T17:15:43.001256+00:00"));
+    }
     #[test]
     fn leading_bracket_timestamp_is_not_dependent_on_http_format() {
         let mut ctx = LogStreamContext::for_path(Path::new("events.log"));

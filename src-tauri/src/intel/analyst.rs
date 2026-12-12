@@ -3360,6 +3360,10 @@ pub fn extract_correlated_events_for_rows_windowed_with_options(
         }
     }
 
+    let has_source_locations = table_exists(conn, "_source_record_locations").unwrap_or(false);
+    if has_source_locations {
+        select_sql.push_str(", (SELECT record_num FROM _source_record_locations WHERE row_num=r.row_num), (SELECT line_num FROM _source_record_locations WHERE row_num=r.row_num), (SELECT byte_offset FROM _source_record_locations WHERE row_num=r.row_num)");
+    }
     let limit_clause = if let Some(cap) = max_events {
         // When filtering across multiple/unnormalized timestamp columns, scan rows before capping.
         if use_single_row_time_sql || !has_window {
@@ -3560,6 +3564,15 @@ pub fn extract_correlated_events_for_rows_windowed_with_options(
                     }
                 }
 
+                if has_source_locations {
+                    let idx = 3 + selected_cols.len();
+                    for (i,key) in ["source_record_num","source_line_num","byte_offset"].iter().enumerate() {
+                        if let Ok(Some(value)) = r.get::<_,Option<i64>>(idx+i) {
+                            raw_fields.insert((*key).to_string(),value.to_string());
+                        }
+                    }
+                    raw_fields.insert("source_locator_kind".into(),"csv_parser_record_1_based_including_header; decoded_stream_boundary".into());
+                }
                 if let Some(raw_ev) = raw_fields.get("raw_evidence").cloned() {
                     if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw_ev) {
                         for (k, v) in map {
