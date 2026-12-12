@@ -328,7 +328,7 @@ fn build_chain(window: &[ChainEvent]) -> Option<IntelChainSummary> {
         tactic_count: independent as i64,
         event_count: window.len() as i64,
         row_count: distinct_rows.len() as i64,
-        // Severity leads with the strongest single match and rewards breadth of progression.
+        // Maximum rule score only; not a confidence probability.
         score: max_score.min(100),
         tactic_names,
         technique_names,
@@ -778,5 +778,43 @@ mod forensic_chain_tests {
             tactic_id: format!("T{i}"), tactic_name: format!("T{i}"), technique_name: format!("tech{i}"), score: 90
         }).collect();
         assert!(compute_cross_file_chains(&events,0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod forensic_chain_policy_integration {
+    use super::*;
+    #[test]
+    fn path_only_matches_remain_leads_even_with_confirmed_host_and_time() {
+        let conn = Connection::open_in_memory().unwrap();
+        let columns = ["path","hostname","AccessTime","ModificationTime"].iter().enumerate().map(|(i,name)| crate::db::ColumnMeta {
+            sql_name: name.to_ascii_lowercase(), original_name: name.to_string(), col_index:i, inferred_type:"text".into()
+        }).collect::<Vec<_>>();
+        crate::db::create_schema(&conn,&columns).unwrap();
+        crate::db::create_intel_schema(&conn).unwrap();
+        crate::db::create_row_time_table(&conn).unwrap();
+        crate::db::create_column_roles_table(&conn).unwrap();
+        conn.execute("INSERT INTO _column_roles(role,sql_name,confidence,status,reasons_json) VALUES ('host','hostname',1.0,'confirmed','[]')",[]).unwrap();
+        for i in 1..=3i64 {
+            conn.execute("INSERT INTO rows(row_num,path,hostname) VALUES (?1,'/usr/share/doc/example','HOST1')",[i]).unwrap();
+            conn.execute("INSERT INTO _row_time VALUES (?1,?2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','explicit_offset')",rusqlite::params![i,1767225600000i64+i]).unwrap();
+            conn.execute("INSERT INTO _intel_match(row_num,tactic_id,tactic_name,technique_id,technique_name,pattern_id,keyword,column_name,score) VALUES (?1,?2,?2,?2,?2,?2,'doc','path',100)",rusqlite::params![i,format!("T{i}")]).unwrap();
+        }
+        let count:i64=conn.query_row("SELECT COUNT(*) FROM _intel_match",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,3);
+        assert!(compute_chains(&conn,"_intel_match").unwrap().is_empty());
+        assert!(collect_cross_file_events_from_db(&conn,"a.csv","a.csv").unwrap().is_empty());
+    }
+    #[test]
+    fn same_host_independent_timed_rows_can_form_cross_file_candidate() {
+        let events:Vec<_>=(0..3i64).map(|i| CrossFileChainEvent{
+            file_path:format!("file{i}"),file_name:format!("file{i}"),row_num:1,
+            host:Some("HOST1".into()),user:None,platform:None,epoch_ms:Some(1000+i),
+            tactic_id:format!("T{i}"),tactic_name:format!("T{i}"),technique_name:format!("tech{i}"),score:60
+        }).collect();
+        let chains=compute_cross_file_chains(&events,0);
+        assert_eq!(chains.len(),1);
+        assert_eq!(chains[0].tactic_count,3);
+        assert_eq!(chains[0].score,60);
     }
 }

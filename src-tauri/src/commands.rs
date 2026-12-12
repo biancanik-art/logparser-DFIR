@@ -5841,17 +5841,9 @@ mod tests {
         let cached = load_cached_intel_matches_internal(files.clone())
             .expect("cached restore succeeds")
             .expect("cached summary present");
-        assert!(!cached.chains.is_empty(), "cross-file attack chain must be detected across 3+ tactics");
-        let chain = &cached.chains[0];
-        assert!(chain.tactic_count >= 3, "chain must span >= 3 tactics");
-        assert!(!chain.sample_file_rows.is_empty(), "cross-file chain must carry sample_file_rows");
-
-        // 3. Loading chain events across files returns rows from multiple participating files
-        let chain_events = get_intel_chain_events_internal(&files, &chain.sample_file_rows)
-            .expect("get_intel_chain_events should succeed");
-        let distinct_chain_files: std::collections::HashSet<String> =
-            chain_events.iter().map(|e| e.file_name.clone()).collect();
-        assert!(distinct_chain_files.len() >= 2, "chain events must span >= 2 files");
+        // The fixture lacks a common confirmed host. Preserve all pivot hits,
+        // but do not manufacture a cross-artifact chain.
+        assert!(cached.chains.is_empty(), "unattributed files must not create attack chains");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -5,6 +5,7 @@ on:
     branches:
       - fix/linux-triage-ingest-coverage
       - gemini/linux-triage-validation
+      - fix/consolidated-forensic-correctness
   workflow_dispatch:
 
 permissions:

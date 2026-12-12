@@ -1718,20 +1718,6 @@ where
     Ok(sheet_name)
 }
 
-#[derive(Debug)]
-struct StoryChain {
-    chain_id: i64,
-    host: Option<String>,
-    start_epoch_ms: Option<i64>,
-    end_epoch_ms: Option<i64>,
-    first_row: i64,
-    last_row: i64,
-    tactic_count: i64,
-    row_count: i64,
-    score: i64,
-    tactic_names: Vec<String>,
-}
-
 const MAX_STORY_EVENTS_PER_CHAIN: i64 = 500;
 
 fn story_utc_text(epoch_ms: i64) -> String {
@@ -1805,7 +1791,7 @@ where
             _ => String::new(),
         };
         let summary = format!(
-            "Candidate cluster {} on {}: {} independently supportable tactics (labels: {}) across {} rows{} (maximum rule score {}; not a confirmed attack).",
+            "Candidate cluster {} on {}: {} independently supportable tactics (labels: {}) across {} rows{} (maximum rule score {}; not a confirmed attack). The event list is a sample (up to 500 matches).",
             chain.chain_id,
             host_label,
             chain.tactic_count,
@@ -2289,6 +2275,7 @@ where
             "keyword",
             "matched_column",
             "evidence",
+            "evidence_class",
         ],
     )?;
     worksheet.set_column_width(0, 11)?;
@@ -2300,6 +2287,7 @@ where
     worksheet.set_column_width(6, 80)?;
 
     let evidence_expr = evidence_case_expression(columns);
+    let evidence_class = crate::intel::chains::evidence_class_sql(conn)?;
     let (timestamp_expression, timestamp_join, timestamp_order) = if has_normalized_time {
         (
             "COALESCE(rt.utc_text, '')",
@@ -2316,7 +2304,7 @@ where
                 m.technique_name,
                 m.keyword,
                 m.column_name,
-                {evidence_expr}
+                {evidence_expr}, {evidence_class}
          FROM _intel_match m
          {timestamp_join}
          JOIN rows r ON r.row_num = m.row_num
@@ -2341,6 +2329,7 @@ where
         let keyword: String = row.get(4)?;
         let matched_column: String = row.get(5)?;
         let evidence: String = row.get(6)?;
+        let evidence_class: String = row.get(7)?;
         writer.write_cells(
             row_num,
             &[
@@ -2350,6 +2339,7 @@ where
                 keyword.as_str(),
                 matched_column.as_str(),
                 evidence.as_str(),
+                evidence_class.as_str(),
             ],
         )?;
     }

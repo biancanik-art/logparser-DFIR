@@ -621,7 +621,7 @@ pub fn load_cached_scan_summary(conn: &Connection) -> Result<Option<IntelScanSum
 
     // Recompute under the current policy rather than republishing stale path-only chains.
     let chains = crate::intel::chains::compute_chains(conn, "_intel_match")?;
-    crate::intel::chains::publish_chains(conn, &chains)?;
+    // Do not write to the source cache during a cached read.
 
     let (rows_ignored, ignored_by_rule) =
         crate::intel::ignore_rules::ignored_rows_summary(conn).unwrap_or_else(|_| (0, Vec::new()));

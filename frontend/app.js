@@ -2806,9 +2806,9 @@
       const chainTitleText = document.createElement("span");
       const updateChainTitleCount = (visibleCount) => {
         const countLabel = visibleCount === chains.length
-          ? `${chains.length} detected multi-stage progression${chains.length === 1 ? "" : "s"}`
+          ? `${chains.length} candidate cluster${chains.length === 1 ? "" : "s"}`
           : `${visibleCount} of ${chains.length} attack chains shown`;
-        chainTitleText.innerHTML = `⚡ Correlated Attack Chains <span class="sidebar-note">(${countLabel})</span>`;
+        chainTitleText.innerHTML = `Candidate Evidence Clusters <span class="sidebar-note">(${countLabel})</span>`;
       };
       updateChainTitleCount(chains.length);
       title.appendChild(chainTitleText);
@@ -2877,7 +2877,7 @@
           if (tIdx < tacticNames.length - 1) {
             const arrow = document.createElement("span");
             arrow.className = "intel-chain-arrow";
-            arrow.textContent = "➔";
+            arrow.textContent = "·";
             flow.appendChild(arrow);
           }
         });
@@ -2888,7 +2888,7 @@
         const hostInfo = chain.host ? `Host/Entity: ${chain.host} | ` : "";
         const userInfo = chain.user ? `User: ${chain.user} | ` : "";
         const techList = (chain.techniqueNames || []).slice(0, 3).join(", ");
-        sub.textContent = `${fileInfo}${hostInfo}${userInfo}Rows ${chain.firstRow}–${chain.lastRow} (Score: ${chain.score}) • Techniques: ${techList}`;
+        sub.textContent = `${fileInfo}${hostInfo}${userInfo}Rows ${chain.firstRow}–${chain.lastRow} (Maximum rule score: ${chain.score}; unverified) • Techniques: ${techList}`;
 
         left.append(flow, sub);
 
@@ -7471,7 +7471,7 @@
     return {
       includeAccessTime: Boolean(document.getElementById("hunting-include-atime-chk")?.checked),
       fseHighRiskOnly: Boolean(document.getElementById("hunting-fse-high-risk-chk")?.checked),
-      hideBenignNoise: document.getElementById("hunting-hide-noise-chk")?.checked ?? true,
+      hideBenignNoise: document.getElementById("hunting-hide-noise-chk")?.checked ?? false,
     };
   }
 

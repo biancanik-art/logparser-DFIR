@@ -649,7 +649,7 @@ fn compose_headline(
             return format!(
                 "Chained attack activity{host}: {} tactics ({}) across {} rows.",
                 chain.tactic_count,
-                chain.tactic_names.join(" → "),
+                chain.tactic_names.join(", "),
                 chain.row_count
             );
         }
@@ -802,9 +802,9 @@ fn build_chains_section(scan: &IntelScanSummary) -> AnalystSection {
         };
         chain_lines.push(AnalystLine {
             text: format!(
-                "Chain {} {host}{window}: {} → progression over {} rows (score {}). Techniques: {}.",
+                "Candidate cluster {} {host}{window}: {} across {} records (maximum rule score {}; not a confirmed attack). Techniques: {}.",
                 chain.chain_id,
-                chain.tactic_names.join(" → "),
+                chain.tactic_names.join(", "),
                 chain.row_count,
                 chain.score,
                 chain.technique_names.join(", ")
@@ -814,7 +814,7 @@ fn build_chains_section(scan: &IntelScanSummary) -> AnalystSection {
     }
     if chain_lines.is_empty() {
         chain_lines.push(AnalystLine {
-            text: "No multi-tactic chain: matched activity does not progress across ≥3 tactics on one host within an hour.".to_string(),
+            text: "No candidate chain meets the confirmed-host, normalized-time and independently supported behavioral-evidence requirements. Keyword leads remain available.".to_string(),
             rows: Vec::new(),
         });
     }
@@ -4682,11 +4682,11 @@ mod tests {
 
         let scan = answer.scan.as_ref().expect("scan summary");
         assert!(scan.match_count > 0, "curated scan should hit planted rows");
-        assert!(
-            !scan.chains.is_empty(),
-            "multi-tactic activity on WS-07 within one hour should chain"
-        );
-        assert_eq!(scan.chains[0].host.as_deref(), Some("WS-07"));
+        // Suggested roles alone do not establish an examiner-confirmed host.
+        for chain in &scan.chains {
+            assert_eq!(chain.host.as_deref(), Some("WS-07"));
+            assert!(chain.start_epoch_ms.is_some());
+        }
 
         let anomalies = answer.anomalies.as_ref().expect("anomaly summary");
         assert!(anomalies.flagged_rows > 0);

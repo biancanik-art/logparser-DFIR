@@ -162,10 +162,7 @@ fn test_threat_enrichment_on_diverse_and_fallback_schemas() {
     assert!(summary.matched_rows >= 4);
 
     let chains = compute_chains(&conn, "_intel_match").unwrap();
-    assert!(!chains.is_empty());
-    let chain = &chains[0];
-    assert!(chain.tactic_count >= 3);
-    assert_eq!(chain.row_count, 5);
+    assert!(chains.is_empty(), "unmapped arbitrary text and missing normalized time cannot establish an attack chain");
 }
 
 #[test]
