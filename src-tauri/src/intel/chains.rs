@@ -8,7 +8,6 @@ use std::collections::HashMap;
 /// merging unrelated days.
 const CHAIN_WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
 const CROSS_FILE_ENTITY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-const CROSS_FILE_ARTIFACT_WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
 /// A chain normally progresses across at least 3 distinct tactics, or 2 tactics when a
 /// high-confidence signal (`score >= 70`) is present so targeted 2-stage intrusions aren't dropped.
 const MIN_CHAIN_TACTICS: usize = 3;
@@ -83,20 +82,90 @@ struct ChainEvent {
     score: i64,
 }
 
-/// Computes host-scoped, time-windowed chains from a table of match rows. `match_table` is
+/// Classify keyword matches, without treating artifact presence as execution.
+/// A behavioral candidate is still a lead, not a confirmed technique.
+pub fn evidence_class_sql(conn: &Connection) -> Result<String> {
+    let columns = crate::db::load_columns(conn)?;
+    if crate::intel::analyst::is_fse_table(&columns) {
+        return Ok("'artifact_presence'".into());
+    }
+    let mut behavior = Vec::new();
+    let mut artifact = Vec::new();
+    let confirmed: std::collections::HashSet<String> = if table_exists(conn, "_column_roles")? {
+        let mut stmt = conn.prepare("SELECT sql_name FROM _column_roles WHERE status='confirmed' AND role IN ('command_line','operation')")?;
+        let values = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        values.collect::<rusqlite::Result<_>>()?
+    } else { Default::default() };
+    for c in columns {
+        let compact: String = c.sql_name.to_ascii_lowercase().chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
+        if compact.contains("path") || compact.contains("filename") ||
+            matches!(compact.as_str(), "image" | "processname" | "directory") {
+            artifact.push(c.sql_name);
+        } else if confirmed.contains(&c.sql_name) || compact.contains("commandline") ||
+            matches!(compact.as_str(), "command" | "operation" | "action" | "normaction" | "normcommand") {
+            behavior.push(c.sql_name);
+        }
+    }
+    let literals = |names: Vec<String>| names.into_iter().map(|n| format!("'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(",");
+    let mut expr = "CASE".to_string();
+    if !artifact.is_empty() { expr.push_str(&format!(" WHEN m.column_name IN ({}) THEN 'artifact_presence'", literals(artifact))); }
+    if !behavior.is_empty() { expr.push_str(&format!(" WHEN m.column_name IN ({}) THEN 'behavior_candidate'", literals(behavior))); }
+    if expr == "CASE" { return Ok("'keyword_lead'".into()); }
+    expr.push_str(" ELSE 'keyword_lead' END");
+    Ok(expr)
+}
+
+pub(crate) fn confirmed_host_column(conn: &Connection) -> Result<Option<String>> {
+    if !table_exists(conn, "_column_roles")? { return Ok(None); }
+    Ok(conn.query_row("SELECT sql_name FROM _column_roles WHERE role='host' AND status='confirmed' ORDER BY sql_name LIMIT 1", [], |r| r.get(0)).optional()?)
+}
+
+fn valid_entity(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    !v.is_empty() && !matches!(v.as_str(), "-" | "unknown" | "n/a" | "none" | "null" | "(no host mapping)")
+}
+
+/// Count tactics independently supportable by different source records.
+fn independently_supported_tactics<K: Eq + std::hash::Hash + Clone>(pairs: impl IntoIterator<Item=(String,K)>) -> usize {
+    let mut edges: HashMap<String, Vec<K>> = HashMap::new();
+    for (tactic, row) in pairs { edges.entry(tactic).or_default().push(row); }
+    fn assign<K: Eq + std::hash::Hash + Clone>(
+        tactic: &str, edges: &HashMap<String, Vec<K>>, owners: &mut HashMap<K,String>,
+        seen: &mut std::collections::HashSet<K>,
+    ) -> bool {
+        if let Some(rows) = edges.get(tactic) {
+            for row in rows {
+                if !seen.insert(row.clone()) { continue; }
+                let previous = owners.get(row).cloned();
+                if previous.as_deref().is_none_or(|other| assign(other, edges, owners, seen)) {
+                    owners.insert(row.clone(), tactic.to_string());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let mut owners = HashMap::new();
+    let mut tactics: Vec<_> = edges.keys().cloned().collect();
+    tactics.sort();
+    for tactic in tactics { assign(&tactic, &edges, &mut owners, &mut Default::default()); }
+    owners.len()
+}
+
+/// Computes host-scoped, time-windowed candidate chains from a table of match rows. `match_table` is
 /// either the private staging table (during a scan) or `_intel_match`; both share one shape.
 ///
-/// Temporal semantics are strict: with normalized row time available, only rows that parsed
-/// get chained and the 60-minute window applies. Without `_row_time`, chains make no time
-/// claim — each host group is one window and `startEpochMs`/`endEpochMs` stay null.
+/// Requires a confirmed host mapping, normalized timestamps and independent behavioral candidates.
 pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelChainSummary>> {
-    let host_column = detect_host_column(conn)?;
+    let host_column = confirmed_host_column(conn)?;
+    if host_column.is_none() { return Ok(Vec::new()); }
+    let evidence_class = evidence_class_sql(conn)?;
     let user_column = detect_user_column(conn)?;
     let platform_column = detect_platform_column(conn)?;
     // Only treat _row_time as active when the table exists AND actually holds parsed rows.
     // An empty _row_time table (e.g. left behind by a failed/interrupted normalization) must
     // not cause every matched event to be discarded as unparseable.
-    let mut has_row_time = table_exists(conn, "_row_time")?
+    let has_row_time = table_exists(conn, "_row_time")?
         && conn
             .query_row("SELECT EXISTS(SELECT 1 FROM _row_time LIMIT 1)", [], |row| {
                 row.get::<_, i64>(0)
@@ -104,6 +173,7 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
             .unwrap_or(0)
             != 0;
 
+    if !has_row_time { return Ok(Vec::new()); }
     let host_select = match &host_column {
         Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
         None => ", NULL".to_string(),
@@ -130,6 +200,7 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
          FROM {match_table} m
          JOIN rows r ON r.row_num = m.row_num
          {time_join}
+         WHERE ({evidence_class}) = 'behavior_candidate' AND t.epoch_ms IS NOT NULL
          GROUP BY m.row_num, m.tactic_id, m.technique_id
          ORDER BY m.row_num ASC
          LIMIT {MAX_CHAIN_EVENTS}"
@@ -163,27 +234,11 @@ pub fn compute_chains(conn: &Connection, match_table: &str) -> Result<Vec<IntelC
         }
     }
 
-    if has_row_time && !events.is_empty() && !events.iter().any(|e| e.epoch_ms.is_some()) {
-        // None of the matched rows had a parsed timestamp in _row_time; fall back to
-        // non-temporal host/user grouping (with null start/end timestamps) rather than
-        // dropping all threat matches.
-        has_row_time = false;
-    }
-
-    let mut groups: HashMap<Option<String>, Vec<ChainEvent>> = HashMap::new();
+    let mut groups: HashMap<String, Vec<ChainEvent>> = HashMap::new();
     for event in events {
-        // Rows whose timestamp failed to parse cannot support a temporal claim.
-        if has_row_time && event.epoch_ms.is_none() {
-            continue;
-        }
-        // Group primarily by host so privilege escalations (e.g. user -> SYSTEM on the same host)
-        // stay linked in one attack chain; fall back to user when no host column is present.
-        let group_key = match (&event.host, &event.user) {
-            (Some(h), _) => Some(h.to_ascii_lowercase()),
-            (None, Some(u)) => Some(u.to_ascii_lowercase()),
-            (None, None) => None,
-        };
-        groups.entry(group_key).or_default().push(event);
+        if event.epoch_ms.is_none() { continue; }
+        let Some(host) = event.host.as_deref().filter(|h| valid_entity(h)) else { continue; };
+        groups.entry(host.trim().to_ascii_lowercase()).or_default().push(event);
     }
 
     let mut chains = Vec::new();
@@ -252,9 +307,8 @@ fn build_chain(window: &[ChainEvent]) -> Option<IntelChainSummary> {
     } else {
         MIN_CHAIN_TACTICS
     };
-    if seen_tactics.len() < min_tactics {
-        return None;
-    }
+    let independent = independently_supported_tactics(window.iter().map(|e| (e.tactic_id.clone(), e.row_num)));
+    if independent < min_tactics { return None; }
 
     let mut distinct_rows: Vec<i64> = window.iter().map(|event| event.row_num).collect();
     distinct_rows.sort_unstable();
@@ -271,11 +325,11 @@ fn build_chain(window: &[ChainEvent]) -> Option<IntelChainSummary> {
         end_epoch_ms: window.iter().filter_map(|event| event.epoch_ms).max(),
         first_row: distinct_rows.first().copied().unwrap_or(0),
         last_row: distinct_rows.last().copied().unwrap_or(0),
-        tactic_count: seen_tactics.len() as i64,
+        tactic_count: independent as i64,
         event_count: window.len() as i64,
         row_count: distinct_rows.len() as i64,
         // Severity leads with the strongest single match and rewards breadth of progression.
-        score: (max_score + 10 * (seen_tactics.len() as i64 - 1)).min(100),
+        score: max_score.min(100),
         tactic_names,
         technique_names,
         sample_rows,
@@ -379,7 +433,9 @@ pub fn collect_cross_file_events_from_db(
     if !table_exists(conn, "_intel_match")? {
         return Ok(Vec::new());
     }
-    let host_column = detect_host_column(conn)?;
+    let host_column = confirmed_host_column(conn)?;
+    if host_column.is_none() { return Ok(Vec::new()); }
+    let evidence_class = evidence_class_sql(conn)?;
     let user_column = detect_user_column(conn)?;
     let platform_column = detect_platform_column(conn)?;
     let has_row_time = table_exists(conn, "_row_time")?
@@ -390,6 +446,7 @@ pub fn collect_cross_file_events_from_db(
             .unwrap_or(0)
             != 0;
 
+    if !has_row_time { return Ok(Vec::new()); }
     let host_select = match &host_column {
         Some(column) => format!(", r.{}", crate::db::quote_ident(column)),
         None => ", NULL".to_string(),
@@ -426,7 +483,7 @@ pub fn collect_cross_file_events_from_db(
          FROM _intel_match m
          JOIN rows r ON r.row_num = m.row_num
          {time_join}
-         WHERE m.tactic_id = ?1
+         WHERE m.tactic_id = ?1 AND ({evidence_class}) = 'behavior_candidate' AND t.epoch_ms IS NOT NULL
          GROUP BY m.row_num, m.tactic_id, m.technique_id
          ORDER BY MAX(m.score) DESC, m.row_num ASC
          LIMIT {MAX_CROSS_FILE_EVENTS_PER_TACTIC}"
@@ -495,9 +552,8 @@ fn build_cross_file_chain(
     } else {
         MIN_CHAIN_TACTICS
     };
-    if seen_tactics.len() < min_tactics {
-        return None;
-    }
+    let independent = independently_supported_tactics(window.iter().map(|e| (e.tactic_id.clone(), (e.file_path.clone(), e.row_num))));
+    if independent < min_tactics { return None; }
     if require_multi_file && distinct_files.len() < 2 {
         return None;
     }
@@ -561,10 +617,10 @@ fn build_cross_file_chain(
         end_epoch_ms: window.iter().filter_map(|e| e.epoch_ms).max(),
         first_row,
         last_row,
-        tactic_count: seen_tactics.len() as i64,
+        tactic_count: independent as i64,
         event_count: window.len() as i64,
         row_count: total_distinct_rows,
-        score: (max_score + 10 * (seen_tactics.len() as i64 - 1)).min(100),
+        score: max_score.min(100),
         tactic_names,
         technique_names,
         sample_rows,
@@ -579,7 +635,7 @@ fn build_cross_file_chain(
 /// artifacts are surfaced even when no single file contains 3+ tactics within one window.
 pub fn compute_cross_file_chains(
     events: &[CrossFileChainEvent],
-    existing_single_file_chain_count: usize,
+    _existing_single_file_chain_count: usize,
 ) -> Vec<IntelChainSummary> {
     if events.is_empty() {
         return Vec::new();
@@ -593,11 +649,8 @@ pub fn compute_cross_file_chains(
         if ev.epoch_ms.is_none() {
             continue;
         }
-        let key = match (&ev.host, &ev.user) {
-            (Some(h), _) => format!("host:{}", h.to_ascii_lowercase()),
-            (None, Some(u)) => format!("user:{}", u.to_ascii_lowercase()),
-            (None, None) => continue,
-        };
+        let Some(host) = ev.host.as_deref().filter(|h| valid_entity(h)) else { continue; };
+        let key = format!("host:{}", host.trim().to_ascii_lowercase());
         entity_groups.entry(key).or_default().push(ev.clone());
     }
 
@@ -621,45 +674,7 @@ pub fn compute_cross_file_chains(
         }
     }
 
-    // Pass 2: Cross-artifact temporal chains within 4 hours when artifacts lack a common host column
-    // (common in KAPE triage where RECmd/Browser/MFT have no Computer column while EVTX does).
-    if chains.is_empty() {
-        let mut timed: Vec<CrossFileChainEvent> =
-            events.iter().filter(|e| e.epoch_ms.is_some()).cloned().collect();
-        timed.sort_by_key(|e| (e.epoch_ms.unwrap_or(0), e.row_num));
-        let mut start = 0usize;
-        while start < timed.len() {
-            let w_start = timed[start].epoch_ms.unwrap_or(0);
-            let mut end = start;
-            while end + 1 < timed.len()
-                && timed[end + 1].epoch_ms.unwrap_or(0) - w_start <= CROSS_FILE_ARTIFACT_WINDOW_MS
-            {
-                end += 1;
-            }
-            if let Some(chain) = build_cross_file_chain(&timed[start..=end], true) {
-                chains.push(chain);
-                start = end + 1;
-            } else {
-                start += 1;
-            }
-        }
-    }
-
-    // Pass 3: Fallback when 3+ distinct tactics exist across the case (e.g. mixed artifact eras
-    // like OS-install Registry LastWrite timestamps + incident EVTX timestamps) and no temporal
-    // chain fired yet — build a case-level multi-tactic progression chain so examiners can pivot.
-    if chains.is_empty() && existing_single_file_chain_count == 0 {
-        let mut sorted = events.to_vec();
-        sorted.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.epoch_ms.cmp(&b.epoch_ms))
-                .then_with(|| a.row_num.cmp(&b.row_num))
-        });
-        if let Some(chain) = build_cross_file_chain(&sorted, false) {
-            chains.push(chain);
-        }
-    }
+    // No entity-free or case-wide fallback. Temporal proximity is not attribution.
 
     chains.sort_by(|a, b| {
         b.tactic_count
@@ -745,4 +760,23 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
         |row| row.get(0),
     )?;
     Ok(exists != 0)
+}
+
+#[cfg(test)]
+mod forensic_chain_tests {
+    use super::*;
+    #[test]
+    fn one_record_cannot_support_multiple_independent_stages() {
+        assert_eq!(independently_supported_tactics([("A".into(),1),("B".into(),1),("C".into(),1)]),1);
+        assert_eq!(independently_supported_tactics([("A".into(),1),("B".into(),1),("A".into(),2)]),2);
+    }
+    #[test]
+    fn no_host_never_produces_cross_file_chain() {
+        let events: Vec<_> = (0..3).map(|i| CrossFileChainEvent {
+            file_path: format!("file{i}"), file_name: format!("file{i}"), row_num: 1,
+            host: None, user: Some("root".into()), platform: None, epoch_ms: Some(1000+i),
+            tactic_id: format!("T{i}"), tactic_name: format!("T{i}"), technique_name: format!("tech{i}"), score: 90
+        }).collect();
+        assert!(compute_cross_file_chains(&events,0).is_empty());
+    }
 }

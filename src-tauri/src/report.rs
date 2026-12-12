@@ -359,8 +359,9 @@ fn write_report_workbook(
             used_sheet_names.insert("timeline".to_string());
         }
 
-        if has_intel_matches && table_has_rows(conn, "_intel_chain")? {
-            sheets_written.push(write_attack_story_sheet(conn, columns, &mut write_state)?);
+        let current_chains = if has_intel_matches { crate::intel::chains::compute_chains(conn, "_intel_match")? } else { Vec::new() };
+        if !current_chains.is_empty() {
+            sheets_written.push(write_attack_story_sheet(conn, columns, &current_chains, &mut write_state)?);
             used_sheet_names.insert("attack story".to_string());
         }
         // Reserved ahead of the tactic loop so a name collision renames the tactic sheet,
@@ -1079,6 +1080,12 @@ where
         ],
         0,
     )?;
+    let imported = db::load_import_info(conn).ok();
+    let source = imported.as_ref().map(|i| i.source_path.as_str()).unwrap_or("unavailable");
+    let sheet = imported.as_ref().map(|i| i.sheet_name.as_str()).unwrap_or("unavailable");
+    writer.write_cells_with_count(first_row_num, &["Report scope","Source path",source,sheet],0)?;
+    writer.write_cells_with_count(first_row_num, &["Report scope","Active-source enrichment","Entire cached source/sheet","Not restricted to Targeted Hunt dates or IOCs. Use the hunt session export for an incident-window timeline."],0)?;
+    writer.write_cells_with_count(first_row_num, &["Report note","MITRE keyword matches","Investigative leads only","Artifact presence does not establish execution. Behavioral candidates and candidate chains require examiner validation. Scores are rule scores, not confidence percentages."],0)?;
     write_date_range(conn, &mut writer)?;
     write_log_type_rollup(columns, roles, first_row_num, &mut writer)?;
     write_distinct_role_values(conn, &mut writer, roles.user.as_ref(), "Users", "user")?;
@@ -1636,6 +1643,7 @@ where
         "matched_column",
         "evidence",
     ];
+    headers.push("evidence_class");
     if let Some(user) = &roles.user {
         headers.push(user.original_name.as_str());
     }
@@ -1662,6 +1670,7 @@ where
         "m.keyword".to_string(),
         "m.column_name".to_string(),
         evidence_expr,
+        crate::intel::chains::evidence_class_sql(conn)?,
     ];
     if let Some(user) = &roles.user {
         select_exprs.push(format!(
@@ -1737,6 +1746,7 @@ fn story_utc_text(epoch_ms: i64) -> String {
 fn write_attack_story_sheet<F>(
     conn: &Connection,
     columns: &[ColumnMeta],
+    current_chains: &[crate::intel::chains::IntelChainSummary],
     state: &mut ReportWriteState<'_, F>,
 ) -> Result<String>
 where
@@ -1769,32 +1779,9 @@ where
     worksheet.set_column_width(7, 110)?;
     worksheet.set_column_width(8, 80)?;
 
-    let chains = {
-        let mut stmt = conn.prepare(
-            "SELECT chain_id, host, start_epoch_ms, end_epoch_ms, first_row, last_row,
-                    tactic_count, row_count, score, tactic_names
-             FROM _intel_chain
-             ORDER BY chain_id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let tactic_names_json: String = row.get(9)?;
-            Ok(StoryChain {
-                chain_id: row.get(0)?,
-                host: row.get(1)?,
-                start_epoch_ms: row.get(2)?,
-                end_epoch_ms: row.get(3)?,
-                first_row: row.get(4)?,
-                last_row: row.get(5)?,
-                tactic_count: row.get(6)?,
-                row_count: row.get(7)?,
-                score: row.get(8)?,
-                tactic_names: serde_json::from_str(&tactic_names_json).unwrap_or_default(),
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let host_column = crate::intel::chains::detect_host_column(conn)?;
+    let chains = current_chains;
+    let evidence_class = crate::intel::chains::evidence_class_sql(conn)?;
+    let host_column = crate::intel::chains::confirmed_host_column(conn)?;
     let has_row_time = table_exists(conn, "_row_time")?;
     let evidence_expr = evidence_case_expression(columns);
 
@@ -1806,7 +1793,7 @@ where
         state.on_progress,
     );
 
-    for chain in &chains {
+    for chain in chains {
         let where_host = chain.host.as_deref().and_then(|_| host_column.as_deref());
         let host_label = chain.host.as_deref().unwrap_or("(no host mapping)");
         let window_text = match (chain.start_epoch_ms, chain.end_epoch_ms) {
@@ -1818,11 +1805,11 @@ where
             _ => String::new(),
         };
         let summary = format!(
-            "Chain {} on {}: {} tactics ({}) across {} rows{} (score {}).",
+            "Candidate cluster {} on {}: {} independently supportable tactics (labels: {}) across {} rows{} (maximum rule score {}; not a confirmed attack).",
             chain.chain_id,
             host_label,
             chain.tactic_count,
-            chain.tactic_names.join(" → "),
+            chain.tactic_names.join(", "),
             chain.row_count,
             window_text,
             chain.score
@@ -1853,8 +1840,11 @@ where
         } else {
             ("''", "", "")
         };
-        let mut predicates = Vec::new();
+        let mut predicates = vec![format!("({evidence_class}) = 'behavior_candidate'")];
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        if chain.sample_rows.is_empty() { continue; }
+        predicates.push(format!("m.row_num IN ({})", chain.sample_rows.iter().map(|_| "?").collect::<Vec<_>>().join(",")));
+        params_vec.extend(chain.sample_rows.iter().copied().map(rusqlite::types::Value::from));
         match (chain.start_epoch_ms, chain.end_epoch_ms) {
             // Chains with a temporal claim were built from time-windowed events; row numbers
             // are not time-ordered, so membership must use the same epoch window.
@@ -1870,7 +1860,7 @@ where
             }
         }
         if let (Some(host_col), Some(host_value)) = (where_host, chain.host.as_deref()) {
-            predicates.push(format!("r.{} = ?", db::quote_ident(host_col)));
+            predicates.push(format!("LOWER(TRIM(r.{})) = LOWER(TRIM(?))", db::quote_ident(host_col)));
             params_vec.push(host_value.to_string().into());
         }
         let sql = format!(
@@ -1901,7 +1891,7 @@ where
                 format!("At {utc_text}")
             };
             let narrative = format!(
-                "{when_text}: {tactic_name} activity ({technique_name}) — '{keyword}' seen in column '{column_name}'."
+                "{when_text}: candidate {tactic_name} mapping ({technique_name}) — keyword '{keyword}' in '{column_name}'; not confirmation of execution."
             );
             writer.write_cells(
                 row_num,
@@ -3767,6 +3757,7 @@ mod tests {
     #[test]
     fn report_includes_attack_story_and_anomalies_sheets_when_data_exists() {
         let (mut conn, columns) = setup_report_fixture(true);
+        conn.execute("UPDATE rows SET device_name='WKSTN-01' WHERE row_num=2", []).unwrap();
         conn.execute(
             "INSERT INTO _intel_chain (
                 chain_id, host, start_epoch_ms, end_epoch_ms, first_row, last_row,
@@ -3799,7 +3790,7 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.to_string()).collect())
             .collect();
         assert_eq!(story_rows[0][2], "chain summary");
-        assert!(story_rows[0][7].contains("Execution → Credential Access"));
+        assert!(story_rows[0][7].contains("Execution, Credential Access"));
         let events: Vec<&Vec<String>> = story_rows
             .iter()
             .filter(|row| row[2] == "event")
@@ -3808,7 +3799,7 @@ mod tests {
         assert!(events
             .iter()
             .all(|row| row[0] == "1" || row[0] == "2"), "{events:?}");
-        assert!(events[0][7].contains("Execution activity (PowerShell)"));
+        assert!(events[0][7].contains("candidate Execution mapping (PowerShell)"));
 
         let anomalies = workbook.worksheet_range("Anomalies").unwrap();
         let anomaly_rows: Vec<Vec<String>> = anomalies

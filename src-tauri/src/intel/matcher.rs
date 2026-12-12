@@ -619,16 +619,9 @@ pub fn load_cached_scan_summary(conn: &Connection) -> Result<Option<IntelScanSum
         }
     }
 
-    let mut chains = crate::intel::chains::load_published_chains(conn)?;
-    if chains.is_empty() && matched_rows > 0 {
-        // Recover chains if a prior scan left _intel_chain empty due to an empty _row_time table.
-        if let Ok(recomputed) = crate::intel::chains::compute_chains(conn, "_intel_match") {
-            if !recomputed.is_empty() {
-                let _ = crate::intel::chains::publish_chains(conn, &recomputed);
-                chains = recomputed;
-            }
-        }
-    }
+    // Recompute under the current policy rather than republishing stale path-only chains.
+    let chains = crate::intel::chains::compute_chains(conn, "_intel_match")?;
+    crate::intel::chains::publish_chains(conn, &chains)?;
 
     let (rows_ignored, ignored_by_rule) =
         crate::intel::ignore_rules::ignored_rows_summary(conn).unwrap_or_else(|_| (0, Vec::new()));
@@ -1036,7 +1029,7 @@ mod tests {
         db::create_column_roles_table(&conn).unwrap();
         conn.execute(
             "INSERT INTO _column_roles (role, sql_name, confidence, status, reasons_json)
-             VALUES ('host', 'hostname', 0.9, 'suggested', '[]')",
+             VALUES ('host', 'hostname', 0.9, 'confirmed', '[]')",
             [],
         )
         .unwrap();
@@ -1081,6 +1074,10 @@ mod tests {
             custom_library_error: None,
         };
 
+        db::create_row_time_table(&conn).unwrap();
+        for row in 1..=4i64 {
+            conn.execute("INSERT INTO _row_time VALUES (?1,?2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','explicit_offset')", rusqlite::params![row,1767225600000i64+row*1000]).unwrap();
+        }
         let evidence_columns = vec!["commandline".to_string()];
         let summary =
             scan_connection_with_library(&mut conn, &evidence_columns, library, |_, _, _| {})
@@ -1092,7 +1089,7 @@ mod tests {
         assert_eq!(chain.tactic_count, 3);
         assert_eq!(chain.row_count, 3);
         assert_eq!(chain.sample_rows, vec![1, 2, 3]);
-        assert_eq!(chain.start_epoch_ms, None);
+        assert_eq!(chain.start_epoch_ms, Some(1767225601000));
 
         let published: i64 = conn
             .query_row("SELECT COUNT(*) FROM _intel_chain", [], |row| row.get(0))
@@ -1386,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_row_time_table_does_not_drop_attack_chains_and_cached_summary_restores_them() {
+    fn empty_row_time_keeps_keyword_matches_but_does_not_create_chains() {
         let mut conn = Connection::open_in_memory().unwrap();
         let columns = vec![
             ColumnMeta {
@@ -1456,23 +1453,10 @@ mod tests {
         let summary =
             scan_connection_with_library(&mut conn, &["commandline".to_string()], library, |_, _, _| {})
                 .unwrap();
-        assert_eq!(summary.chains.len(), 1, "empty _row_time must not suppress chains");
-
-        // Cached restore returns the exact persisted chain without re-scanning.
-        let restored = load_cached_scan_summary(&conn)
-            .unwrap()
-            .expect("cached scan summary must exist");
-        assert_eq!(restored.chains.len(), 1);
-        assert_eq!(restored.chains[0].host.as_deref(), Some("SRV-CHAIN"));
-        assert_eq!(restored.chains[0].tactic_count, 3);
-
-        // Even if _intel_chain was previously wiped to 0 rows, cached restore heals it from _intel_match.
-        conn.execute("DELETE FROM _intel_chain", []).unwrap();
-        let healed = load_cached_scan_summary(&conn)
-            .unwrap()
-            .expect("cached scan summary must heal wiped chains");
-        assert_eq!(healed.chains.len(), 1, "wiped _intel_chain must auto-recover from _intel_match");
-        assert_eq!(healed.chains[0].sample_rows, vec![1, 2, 3]);
+        assert!(summary.match_count > 0);
+        assert!(summary.chains.is_empty(), "no normalized timestamps, no temporal chain");
+        let restored = load_cached_scan_summary(&conn).unwrap().unwrap();
+        assert!(restored.chains.is_empty());
     }
 
     #[test]
@@ -1567,13 +1551,9 @@ mod tests {
                 "expected {expected} to match, got {matched_ids:?}"
             );
         }
-        assert!(
-            !summary.chains.is_empty(),
-            "expected at least one attack chain on ip-10-0-1-42"
-        );
-        assert_eq!(summary.chains[0].platform.as_deref(), Some("Linux"));
-
+        // Unmapped raw text and no normalized time cannot establish an attack chain.
+        assert!(summary.chains.is_empty());
         let restored = load_cached_scan_summary(&conn).unwrap().unwrap();
-        assert_eq!(restored.chains[0].platform.as_deref(), Some("Linux"));
+        assert!(restored.chains.is_empty());
     }
 }
