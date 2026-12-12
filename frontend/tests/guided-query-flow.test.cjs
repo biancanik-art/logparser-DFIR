@@ -2609,3 +2609,35 @@ test("unified grid paginates hunt session, add buttons removed, and full case ex
   assert.equal(sessionExports.length, 1);
   assert.equal(sessionExports[0].sessionId, "session_2");
 });
+
+// Regression: do not invalidate a running import or recursively remove sources.
+test("failed switch preserves workspace and ignores removal during import", async () => {
+  let rejectImport, entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  let calls = 0;
+  const app = bootApp({commandHandlers:{
+    import_sheet: async args => {
+      if (args.path.endsWith("bad.csv")) {
+        calls++;
+        return new Promise((resolve,reject) => { rejectImport = reject; entered(); });
+      }
+      return {rowCount:1,fromCache:true,columns:[{originalName:"Raw",sqlName:"raw"}]};
+    }
+  }});
+  await loadFixture(app);
+  const loaded = app.debug.getLoadedFilesForTest();
+  loaded.push({path:"C:/fixture/bad.csv",sheet:"bad",name:"bad.csv",rowCount:1});
+  for(let i=0;i<767;i++) loaded.push({path:"C:/fixture/file"+i+".csv",sheet:"data",name:"file"+i+".csv"});
+  const before=loaded.map(f=>f.path);
+  const pending=app.debug.switchLoadedFileForTest(1);
+  await started;
+  await app.debug.removeFileForTest();
+  await app.debug.switchLoadedFileForTest(2);
+  assert.deepEqual([...app.debug.getLoadedFilesForTest().map(f=>f.path)], [...before]);
+  rejectImport(new Error("Another file is already being imported"));
+  await pending;
+  assert.equal(calls,1);
+  assert.equal(app.debug.getLoadedFilesForTest().length,769);
+  assert.equal(app.debug.getGuidedState().sourceLoadInFlight,false);
+  assert.ok(app.debug.getLoadedFilesForTest()[1].error);
+});

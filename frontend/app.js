@@ -331,6 +331,11 @@
   let countRequestSequence = 0;
   let activeCountRequest = null;
   let sheetLoadInFlight = false;
+  let batchCachingInFlight = false;
+  let workspaceClearInFlight = false;
+  function evidenceMutationBlocked() {
+    return sheetLoadInFlight || batchCachingInFlight || workspaceClearInFlight;
+  }
   let sourceLoadSequence = 0;
   let activeSourceLoad = null;
   let activeSheetImport = null;
@@ -427,7 +432,7 @@
 
   function setControlsEnabled(enabled) {
     controlsEnabled = enabled;
-    removeFileBtn.disabled = !enabled;
+    removeFileBtn.disabled = !enabled || evidenceMutationBlocked();
     searchBox.disabled = isUnifiedCorrelatedMode ? false : !enabled;
     guidedSearchBox.disabled = !enabled;
     guidedSearchSubmit.disabled = !enabled;
@@ -461,8 +466,9 @@
 
   function setSourceLoadInFlight(inFlight) {
     sheetLoadInFlight = inFlight;
-    openFileBtn.disabled = inFlight;
-    sheetLoadBtn.disabled = inFlight;
+    openFileBtn.disabled = evidenceMutationBlocked();
+    sheetLoadBtn.disabled = inFlight || workspaceClearInFlight;
+    updateWorkspaceMutationControls();
     searchBox.disabled = isUnifiedCorrelatedMode ? false : (inFlight || !controlsEnabled);
     reportExportBtn.disabled = inFlight || !controlsEnabled || activeReportExport !== null;
     exportCsvBtn.disabled = inFlight || !controlsEnabled;
@@ -5740,7 +5746,7 @@
   // -- import flow --------------------------------------------------------------
 
   async function pickAndOpenFile() {
-    if (sheetLoadInFlight) return null;
+    if (evidenceMutationBlocked()) return null;
     setSourceLoadInFlight(true);
     const previousPath = currentPath;
     const previousSheet = currentSheet;
@@ -5840,7 +5846,7 @@
   }
 
   async function pickAndOpenFolder() {
-    if (sheetLoadInFlight || batchCachingInFlight) {
+    if (evidenceMutationBlocked()) {
       alert("A file ingestion or background indexing task is currently running. Please wait for it to complete.");
       return;
     }
@@ -5980,9 +5986,9 @@
     }
   }
 
-  let batchCachingInFlight = false;
 
   async function batchEnsureCached(filePaths) {
+    if (batchCachingInFlight || workspaceClearInFlight) return [];
     if (!Array.isArray(filePaths) || filePaths.length === 0) return [];
 
     const targets = [];
@@ -6002,9 +6008,9 @@
 
     if (targets.length === 0) return [];
 
+    batchCachingInFlight = true;
     updateFileSwitcherUi();
     renderCorrelationScope();
-    batchCachingInFlight = true;
 
     try {
       const results = await invoke("batch_ensure_cached", { files: targets });
@@ -6044,26 +6050,47 @@
       return [];
     } finally {
       batchCachingInFlight = false;
+      targets.forEach(t => {
+        const entry = loadedFiles.find(f => f.path === t.path);
+        if (entry?.indexing) { entry.indexing = false; entry.error = entry.error || "Indexing did not return a result"; }
+      });
+      updateFileSwitcherUi();
+      renderCorrelationScope();
     }
   }
 
+  function updateWorkspaceMutationControls() {
+    const blocked = evidenceMutationBlocked();
+    if (removeFileBtn) removeFileBtn.disabled = blocked || !currentPath || loadedFiles.length === 0;
+    if (clearAllFilesBtn) clearAllFilesBtn.disabled = blocked || loadedFiles.length === 0;
+    if (fileSwitcher) fileSwitcher.disabled = blocked;
+    if (openFileBtn) openFileBtn.disabled = blocked;
+  }
+
   function updateFileSwitcherUi() {
+    updateWorkspaceMutationControls();
     if (clearAllFilesBtn) {
-      if (loadedFiles.length > 1) {
+      if (loadedFiles.length > 1 || (loadedFiles.length === 1 && !currentPath)) {
         clearAllFilesBtn.style.display = "inline-block";
-        clearAllFilesBtn.disabled = false;
+        clearAllFilesBtn.disabled = evidenceMutationBlocked();
       } else {
         clearAllFilesBtn.style.display = "none";
         clearAllFilesBtn.disabled = true;
       }
     }
     if (removeFileBtn) {
-      removeFileBtn.disabled = loadedFiles.length === 0;
+      removeFileBtn.disabled = evidenceMutationBlocked() || !currentPath || loadedFiles.length === 0;
     }
     if (!fileSwitcher || !fileSwitcherWrap) return;
-    if (loadedFiles.length > 1) {
+    if (loadedFiles.length > 1 || (loadedFiles.length === 1 && !currentPath)) {
       fileSwitcherWrap.classList.remove("hidden");
       fileSwitcher.innerHTML = "";
+      activeFileIndex = -1;
+      if (!currentPath || !loadedFiles.some(f => f.path === currentPath)) {
+        const placeholder = document.createElement("option");
+        placeholder.value = "-1"; placeholder.textContent = "Select evidence source"; placeholder.selected = true;
+        fileSwitcher.appendChild(placeholder);
+      }
       loadedFiles.forEach((file, idx) => {
         const opt = document.createElement("option");
         opt.value = String(idx);
@@ -6093,7 +6120,7 @@
     if (index < 0 || index >= loadedFiles.length) return;
     const fileEntry = loadedFiles[index];
     if (fileEntry.path === currentPath && fileEntry.sheet === currentSheet) return;
-    if (sheetLoadInFlight) return;
+    if (evidenceMutationBlocked()) { updateFileSwitcherUi(); return; }
     setSourceLoadInFlight(true);
     const sourceRequest = {
       id: ++sourceLoadSequence,
@@ -6109,15 +6136,23 @@
         const sheets = await invoke("list_sheets", { path: fileEntry.path });
         sheetToLoad = sheets[0];
       }
-      await loadSheet(sheetToLoad, sourceRequest);
+      if (!sheetToLoad) throw new Error("No readable sheet in selected source");
+      return await loadSheet(sheetToLoad, sourceRequest);
     } catch (err) {
       console.error("switchLoadedFile failed", err);
+      const entry = loadedFiles.find(f => f.path === sourceRequest.path);
+      if (entry) entry.error = String(err);
+      if (activeSourceLoad === sourceRequest) activeSourceLoad = null;
       alert(`Could not switch file: ${err}`);
+    } finally {
+      if (activeSourceLoad === sourceRequest) activeSourceLoad = null;
+      setSourceLoadInFlight(false);
+      updateFileSwitcherUi();
     }
   }
 
   async function loadSheet(sheet, sourceRequest = activeSourceLoad) {
-    if (!sourceRequest || sourceRequest !== activeSourceLoad || !sheet) return null;
+    if (!sourceRequest || sourceRequest !== activeSourceLoad || !sheet || activeSheetImport || workspaceClearInFlight) return null;
     const importRequest = {
       id: ++sourceLoadSequence,
       sourceRequest,
@@ -6150,15 +6185,21 @@
       return summary;
     } catch (err) {
       if (activeSheetImport !== importRequest) return null;
+      // Never remove a registered source or recursively switch on import failure.
+      // Keep the frontend lock until cleanup finishes.
+      const failed = loadedFiles.find(f => f.path === importRequest.path);
+      if (failed) { failed.error = String(err); failed.indexing = false; }
       activeSheetImport = null;
       activeSourceLoad = null;
-      setSourceLoadInFlight(false);
-      hideProgress();
-      // import_sheet clears the backend's prior loaded state before it starts. A failed import
-      // therefore cannot safely restore the old table UI; clear it so frontend and backend agree.
-      await removeFile();
+      resetActiveEvidenceGrid();
       alert(`Import failed: ${err}`);
-      throw err;
+      return null;
+    } finally {
+      if (activeSheetImport === importRequest) activeSheetImport = null;
+      if (activeSourceLoad === sourceRequest) activeSourceLoad = null;
+      setSourceLoadInFlight(false);
+      updateFileSwitcherUi();
+      renderCorrelationScope();
     }
   }
 
@@ -6851,33 +6892,13 @@
     });
   }
 
-  function removeFile() {
-    invalidateHuntSession();
+  function resetActiveEvidenceGrid() {
     sourceLoadSequence += 1;
     activeSourceLoad = null;
     activeSheetImport = null;
-    setSourceLoadInFlight(false);
-    sheetPicker.classList.add("hidden");
-
-    if (currentPath && loadedFiles.length > 1) {
-      const remIdx = loadedFiles.findIndex((f) => f.path === currentPath);
-      if (remIdx !== -1) {
-        loadedFiles.splice(remIdx, 1);
-      }
-      updateFileSwitcherUi();
-      renderCorrelationScope();
-      if (loadedFiles.length > 0) {
-        const nextIdx = Math.min(remIdx, loadedFiles.length - 1);
-        return switchLoadedFile(nextIdx);
-      }
-    }
-
-    loadedFiles = [];
     activeFileIndex = -1;
     crossIocSummary = null;
-    updateFileSwitcherUi();
-    renderCorrelationScope();
-
+    sheetPicker.classList.add("hidden");
     if (table) {
       table.destroy();
       table = null;
@@ -6905,11 +6926,34 @@
     updateGridAiStageButton();
     if (firstPageBtn) firstPageBtn.disabled = true;
     if (pageSizeSelect) pageSizeSelect.disabled = true;
-    return invoke("clear_loaded_file").catch((err) => {
-      // The local generation/UI have already been invalidated synchronously. Keep the app in
-      // that safe empty state and surface a backend-clear failure for diagnostics.
+  }
+
+  async function removeFile(clearAll = false) {
+    if (evidenceMutationBlocked()) return;
+    if (!clearAll && !currentPath) return;
+    invalidateHuntSession();
+    const remIdx = loadedFiles.findIndex(f => f.path === currentPath);
+    if (clearAll) loadedFiles.length = 0;
+    else if (remIdx >= 0) loadedFiles.splice(remIdx, 1);
+    workspaceClearInFlight = true;
+    updateWorkspaceMutationControls();
+    resetActiveEvidenceGrid();
+    updateFileSwitcherUi();
+    renderCorrelationScope();
+    try {
+      await invoke("clear_loaded_file");
+    } catch (err) {
       console.error("clear_loaded_file failed", err);
-    });
+      alert(`Could not clear active source: ${err}`);
+      return;
+    } finally {
+      workspaceClearInFlight = false;
+      updateFileSwitcherUi();
+    }
+    // Only the examiner's explicit removal may select the next source once.
+    if (!clearAll && loadedFiles.length > 0) {
+      return switchLoadedFile(Math.min(Math.max(0, remIdx), loadedFiles.length - 1));
+    }
   }
 
   // -- export flow --------------------------------------------------------------
@@ -9289,12 +9333,9 @@
 
   if (clearAllFilesBtn) {
     clearAllFilesBtn.addEventListener("click", async () => {
-      if (loadedFiles.length === 0) return;
-      if (await requestConfirmation(`Remove all ${loadedFiles.length} loaded evidence files from the workspace?`)) {
-        loadedFiles.length = 0;
-        removeFile();
-        updateFileSwitcherUi();
-        renderCorrelationScope();
+      if (loadedFiles.length === 0 || evidenceMutationBlocked()) return;
+      if (await requestConfirmation(`Remove all ${loadedFiles.length} loaded evidence files from the workspace?`) && !evidenceMutationBlocked()) {
+        await removeFile(true);
       }
     });
   }
@@ -10407,8 +10448,9 @@
       return runIocExtraction();
     },
     removeFileForTest() {
-      removeFile();
+      return removeFile();
     },
+    switchLoadedFileForTest(index) { return switchLoadedFile(index); },
     getLoadedFilesForTest() {
       return loadedFiles;
     },
